@@ -1,6 +1,7 @@
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
+from app.agents.concept_analysis import ConceptAnalysis, analyze_concept
 from app.services.gemini import generate_reply
 
 app = FastAPI(
@@ -33,3 +34,16 @@ def chat(request: ChatRequest):
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
     return ChatResponse(reply=reply)
+
+
+class ConceptRequest(BaseModel):
+    prompt: str
+
+
+@app.post("/agents/concept-analysis", response_model=ConceptAnalysis)
+def concept_analysis(request: ConceptRequest):
+    """Break a topic/question down into a structured concept map."""
+    try:
+        return analyze_concept(request.prompt)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
