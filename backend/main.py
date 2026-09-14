@@ -1,7 +1,9 @@
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
-from app.agents.concept_analysis import ConceptAnalysis, analyze_concept
+from app.agents.concept_analysis import analyze_concept
+from app.models.learning import ConceptAnalysis, LearningSession
+from app.orchestration.orchestrator import build_learning_session
 from app.services.gemini import generate_reply
 
 app = FastAPI(
@@ -42,8 +44,29 @@ class ConceptRequest(BaseModel):
 
 @app.post("/agents/concept-analysis", response_model=ConceptAnalysis)
 def concept_analysis(request: ConceptRequest):
-    """Break a topic/question down into a structured concept map."""
+    """Break a topic/question down into a structured concept map.
+
+    Single-agent debug route — exercises the Concept Analysis Agent in
+    isolation. Real learner-facing requests should go through /learn.
+    """
     try:
         return analyze_concept(request.prompt)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+class LearnRequest(BaseModel):
+    prompt: str
+
+
+@app.post("/learn", response_model=LearningSession)
+def learn(request: LearnRequest):
+    """Full pipeline: analyze the concept, then plan how to teach it.
+
+    main.py doesn't know or care how many agents that takes — it just calls
+    the orchestrator.
+    """
+    try:
+        return build_learning_session(request.prompt)
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
