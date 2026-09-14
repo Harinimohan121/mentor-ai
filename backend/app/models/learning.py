@@ -87,6 +87,47 @@ class VisualExplanation(BaseModel):
     steps: list[VisualStep]
 
 
+class AssessmentQuestion(BaseModel):
+    """One question posed to the learner."""
+
+    question: str
+    type: Literal["conceptual", "application", "recall"] = Field(
+        description=(
+            "conceptual = why it works, application = applying it to a new "
+            "case, recall = remembering a definition or fact"
+        )
+    )
+    difficulty: Literal["beginner", "intermediate", "advanced"]
+
+
+class Assessment(BaseModel):
+    """Stage 1 output of the Assessment Agent: the generated question set."""
+
+    questions: list[AssessmentQuestion]
+
+
+class AssessmentResult(BaseModel):
+    """Stage 2 output of the Assessment Agent: judgement of one learner answer.
+
+    The Adaptation Agent will branch on `understanding`, so it is a closed
+    set rather than free text.
+    """
+
+    score: float = Field(
+        description="0.0 = completely wrong, 1.0 = fully correct"
+    )
+    understanding: Literal["mastered", "partial", "struggling"]
+    misconceptions: list[str] = Field(
+        description=(
+            "Specific misunderstandings this answer reveals; empty list if "
+            "the answer is sound"
+        )
+    )
+    feedback: str = Field(
+        description="One or two sentences addressed directly to the learner"
+    )
+
+
 class LearningSession(BaseModel):
     """Combined result the orchestrator hands back for one learner request."""
 

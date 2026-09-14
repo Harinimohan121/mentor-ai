@@ -1,8 +1,17 @@
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
+from app.agents.assessment import create_assessment, evaluate_answer
 from app.agents.concept_analysis import analyze_concept
-from app.models.learning import ConceptAnalysis, LearningSession
+from app.models.learning import (
+    Assessment,
+    AssessmentQuestion,
+    AssessmentResult,
+    ConceptAnalysis,
+    LearningPlan,
+    LearningSession,
+    VisualExplanation,
+)
 from app.orchestration.orchestrator import build_learning_session
 from app.services.gemini import generate_reply
 
@@ -68,5 +77,39 @@ def learn(request: LearnRequest):
     """
     try:
         return build_learning_session(request.prompt)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+class AssessmentRequest(BaseModel):
+    """Shaped to match a /learn response, so its output can be piped straight in."""
+
+    concept: ConceptAnalysis
+    plan: LearningPlan
+    visual_explanation: VisualExplanation
+
+
+@app.post("/agents/assessment", response_model=Assessment)
+def assessment(request: AssessmentRequest):
+    """Stage 1 debug route: generate questions for an already-taught concept."""
+    try:
+        return create_assessment(
+            request.concept, request.plan, request.visual_explanation
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+class EvaluateAnswerRequest(BaseModel):
+    concept: ConceptAnalysis
+    question: AssessmentQuestion
+    answer: str
+
+
+@app.post("/agents/assessment/evaluate", response_model=AssessmentResult)
+def evaluate(request: EvaluateAnswerRequest):
+    """Stage 2 debug route: grade one learner answer and surface misconceptions."""
+    try:
+        return evaluate_answer(request.concept, request.question, request.answer)
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
