@@ -6,6 +6,8 @@ each agent module) means an agent can depend on another agent's output type
 without importing that agent's prompt/call logic.
 """
 
+from typing import Literal
+
 from pydantic import BaseModel, Field
 
 
@@ -45,8 +47,49 @@ class LearningPlan(BaseModel):
     estimated_steps: int = Field(description="Number of steps in the plan")
 
 
+class VisualElement(BaseModel):
+    """One data element as it appears at a given step of a visualization."""
+
+    value: str = Field(description="What to display, e.g. '40'")
+    state: Literal["default", "highlighted", "eliminated", "found"] = Field(
+        description=(
+            "default = not yet relevant, highlighted = currently being "
+            "examined, eliminated = ruled out of the search space, "
+            "found = the answer"
+        )
+    )
+
+
+class VisualStep(BaseModel):
+    """One frame of a visual explanation: the full element state + narration."""
+
+    step: int
+    elements: list[VisualElement] = Field(
+        description="The complete visual at this step, in display order"
+    )
+    explanation: str = Field(
+        description="One sentence narrating what happens at this step"
+    )
+
+
+class VisualExplanation(BaseModel):
+    """Output of the Visual Explanation Agent: how to visualize the concept.
+
+    This is NOT an image. It's a structured, step-by-step description that a
+    frontend renders as an interactive diagram.
+    """
+
+    visual_type: Literal["array"] = Field(
+        description="Which kind of diagram the frontend should render"
+    )
+    title: str
+    description: str = Field(description="One sentence describing the visualization overall")
+    steps: list[VisualStep]
+
+
 class LearningSession(BaseModel):
     """Combined result the orchestrator hands back for one learner request."""
 
     concept: ConceptAnalysis
     plan: LearningPlan
+    visual_explanation: VisualExplanation
