@@ -10,13 +10,33 @@ _client: genai.Client | None = None
 
 T = TypeVar("T", bound=BaseModel)
 
+# Gemini intermittently returns 503 ("model overloaded") and 429 (rate
+# limited). A single /learn request already fans out to several sequential
+# model calls, so without retries one transient blip fails the whole
+# pipeline. Configured on the client so every call made through this module
+# is covered and no agent needs to know retries exist.
+#
+# Only genuinely transient statuses are listed: 4xx validation errors and
+# malformed-response errors are NOT retried, since retrying them would just
+# fail again more slowly.
+RETRY_OPTIONS = types.HttpRetryOptions(
+    attempts=4,  # the original request plus up to 3 retries
+    initial_delay=1.0,  # seconds before the first retry
+    exp_base=2.0,  # then ~2s, ~4s
+    max_delay=8.0,
+    http_status_codes=[429, 503],
+)
+
 
 def get_client() -> genai.Client:
     """Lazily create a single shared Gemini client."""
     global _client
     if _client is None:
         settings.validate()
-        _client = genai.Client(api_key=settings.gemini_api_key)
+        _client = genai.Client(
+            api_key=settings.gemini_api_key,
+            http_options=types.HttpOptions(retry_options=RETRY_OPTIONS),
+        )
     return _client
 
 
