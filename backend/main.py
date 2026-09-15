@@ -1,9 +1,11 @@
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
+from app.agents.adaptation import decide_adaptation
 from app.agents.assessment import create_assessment, evaluate_answer
 from app.agents.concept_analysis import analyze_concept
 from app.models.learning import (
+    AdaptationDecision,
     Assessment,
     AssessmentQuestion,
     AssessmentResult,
@@ -111,5 +113,26 @@ def evaluate(request: EvaluateAnswerRequest):
     """Stage 2 debug route: grade one learner answer and surface misconceptions."""
     try:
         return evaluate_answer(request.concept, request.question, request.answer)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+class AdaptationRequest(BaseModel):
+    concept: ConceptAnalysis
+    plan: LearningPlan
+    visual_explanation: VisualExplanation
+    result: AssessmentResult
+
+
+@app.post("/agents/adaptation", response_model=AdaptationDecision)
+def adaptation(request: AdaptationRequest):
+    """Debug route: decide what Mentor should change based on performance."""
+    try:
+        return decide_adaptation(
+            request.concept,
+            request.plan,
+            request.visual_explanation,
+            request.result,
+        )
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc

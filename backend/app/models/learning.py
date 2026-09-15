@@ -128,6 +128,48 @@ class AssessmentResult(BaseModel):
     )
 
 
+class AdaptationDecision(BaseModel):
+    """Output of the Adaptation Agent: what Mentor should change next.
+
+    Deliberately a decision and nothing more — this agent never produces
+    teaching content itself. The orchestrator reads `action` and invokes
+    whichever agent actually does the work, which is what keeps the
+    Visual Explanation Agent meaningful.
+    """
+
+    action: Literal[
+        "re_explain", "increase_difficulty", "move_to_next", "reassess"
+    ] = Field(
+        description=(
+            "re_explain = teach this same concept again, differently; "
+            "increase_difficulty = same concept, more demanding treatment; "
+            "move_to_next = learner is ready for a new concept; "
+            "reassess = the evidence was inconclusive, ask again"
+        )
+    )
+    reason: str = Field(
+        description=(
+            "One sentence justifying the decision, referring to how the "
+            "learner actually performed"
+        )
+    )
+    target_misconception: str | None = Field(
+        description=(
+            "The specific misunderstanding a re-explanation must fix. "
+            "Null unless the action calls for re-teaching."
+        )
+    )
+    new_explanation_style: str | None = Field(
+        description=(
+            "A different teaching style to try next, e.g. example-driven. "
+            "Null when the explanation approach should not change."
+        )
+    )
+    difficulty: Literal["beginner", "intermediate", "advanced"] = Field(
+        description="The level the next teaching step should target"
+    )
+
+
 class LearningSession(BaseModel):
     """Combined result the orchestrator hands back for one learner request."""
 
