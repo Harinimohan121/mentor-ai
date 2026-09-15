@@ -13,7 +13,9 @@ class Settings:
     """
 
     gemini_api_key: str = os.environ.get("GEMINI_API_KEY", "")
-    gemini_model: str = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+    # 2.5-era models now 404 for new API keys, so the fallback tracks a
+    # currently-available lite model. GEMINI_MODEL in .env overrides this.
+    gemini_model: str = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
     def validate(self) -> None:
         if not self.gemini_api_key:

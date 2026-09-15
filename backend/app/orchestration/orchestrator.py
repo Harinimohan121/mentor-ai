@@ -5,7 +5,7 @@ Two phases, because adapting requires something to adapt to:
   build_learning_session()    Concept -> Plan -> Visual -> Assessment
                               (the learner has not answered anything yet)
 
-  process_learner_answer()    Evaluate -> Adapt
+  process_learner_answer()    Evaluate -> Adapt -> (re-explain if asked)
                               (runs once the learner submits an answer)
 
 Deliberately stateless: nothing here remembers a learner between calls, so
@@ -54,7 +54,28 @@ def process_learner_answer(
     question: AssessmentQuestion,
     answer: str,
 ) -> AdaptationOutcome:
-    """Grade the learner's answer, then decide what Mentor should change."""
+    """Grade the learner's answer, decide what to change, then act on it.
+
+    The Adaptation Agent only decides; interpreting its decision happens
+    here. re_explain routes back through the Visual Explanation Agent,
+    carrying the style and misconception the decision asked for — so the
+    agent that makes explanations still makes this one.
+    """
     result = evaluate_answer(concept, question, answer)
     decision = decide_adaptation(concept, plan, visual_explanation, result)
-    return AdaptationOutcome(result=result, decision=decision)
+
+    next_visual_explanation = None
+    if decision.action == "re_explain":
+        next_visual_explanation = create_visual_explanation(
+            concept,
+            plan,
+            explanation_style=decision.new_explanation_style,
+            target_misconception=decision.target_misconception,
+            difficulty=decision.difficulty,
+        )
+
+    return AdaptationOutcome(
+        result=result,
+        decision=decision,
+        next_visual_explanation=next_visual_explanation,
+    )

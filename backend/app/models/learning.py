@@ -187,10 +187,21 @@ class LearningSession(BaseModel):
 class AdaptationOutcome(BaseModel):
     """What the orchestrator hands back once the learner has answered.
 
-    Carries both how the learner did and what Mentor decided to do about
-    it. The decision is returned, not executed — the caller drives the next
-    step, which keeps the orchestrator stateless.
+    Carries how the learner did, what Mentor decided to do about it, and —
+    when the decision was to re-teach — the replacement explanation itself.
+
+    Only the re_explain branch is carried out. increase_difficulty and
+    move_to_next are returned as decisions for the caller to drive, since
+    acting on them means choosing new material rather than re-teaching the
+    same concept.
     """
 
     result: AssessmentResult
     decision: AdaptationDecision
+    next_visual_explanation: VisualExplanation | None = Field(
+        default=None,
+        description=(
+            "A fresh explanation targeting the learner's misconception. "
+            "Present only when the decision was re_explain."
+        ),
+    )
