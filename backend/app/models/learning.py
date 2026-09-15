@@ -171,8 +171,26 @@ class AdaptationDecision(BaseModel):
 
 
 class LearningSession(BaseModel):
-    """Combined result the orchestrator hands back for one learner request."""
+    """What the orchestrator hands back when a learner asks to learn something.
+
+    Stops at the generated questions: adapting requires an answer, and the
+    learner has not given one yet. Their answer arrives as a separate
+    request and produces an AdaptationOutcome.
+    """
 
     concept: ConceptAnalysis
     plan: LearningPlan
     visual_explanation: VisualExplanation
+    assessment: Assessment
+
+
+class AdaptationOutcome(BaseModel):
+    """What the orchestrator hands back once the learner has answered.
+
+    Carries both how the learner did and what Mentor decided to do about
+    it. The decision is returned, not executed — the caller drives the next
+    step, which keeps the orchestrator stateless.
+    """
+
+    result: AssessmentResult
+    decision: AdaptationDecision

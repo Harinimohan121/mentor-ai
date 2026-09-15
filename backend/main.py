@@ -6,6 +6,7 @@ from app.agents.assessment import create_assessment, evaluate_answer
 from app.agents.concept_analysis import analyze_concept
 from app.models.learning import (
     AdaptationDecision,
+    AdaptationOutcome,
     Assessment,
     AssessmentQuestion,
     AssessmentResult,
@@ -14,7 +15,10 @@ from app.models.learning import (
     LearningSession,
     VisualExplanation,
 )
-from app.orchestration.orchestrator import build_learning_session
+from app.orchestration.orchestrator import (
+    build_learning_session,
+    process_learner_answer,
+)
 from app.services.gemini import generate_reply
 
 app = FastAPI(
@@ -72,13 +76,42 @@ class LearnRequest(BaseModel):
 
 @app.post("/learn", response_model=LearningSession)
 def learn(request: LearnRequest):
-    """Full pipeline: analyze the concept, then plan how to teach it.
+    """Teach a concept and ask about it: analyze, plan, visualize, assess.
 
     main.py doesn't know or care how many agents that takes — it just calls
     the orchestrator.
     """
     try:
         return build_learning_session(request.prompt)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+class RespondRequest(BaseModel):
+    """The learner's answer, plus the session context it belongs to.
+
+    The client passes back what /learn already gave it, which is what lets
+    the orchestrator stay stateless.
+    """
+
+    concept: ConceptAnalysis
+    plan: LearningPlan
+    visual_explanation: VisualExplanation
+    question: AssessmentQuestion
+    answer: str
+
+
+@app.post("/learn/respond", response_model=AdaptationOutcome)
+def respond(request: RespondRequest):
+    """Grade the learner's answer and decide what Mentor should change next."""
+    try:
+        return process_learner_answer(
+            request.concept,
+            request.plan,
+            request.visual_explanation,
+            request.question,
+            request.answer,
+        )
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 

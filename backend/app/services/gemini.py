@@ -27,6 +27,12 @@ RETRY_OPTIONS = types.HttpRetryOptions(
     http_status_codes=[429, 503],
 )
 
+# Without an explicit timeout a stalled connection hangs the request
+# forever — observed in practice, with the server holding a /learn/respond
+# open for 400s until the client gave up. A normal call takes 5-15s, so 60s
+# is generous for a slow one while still failing fast on a stall.
+REQUEST_TIMEOUT_MS = 60_000
+
 
 def get_client() -> genai.Client:
     """Lazily create a single shared Gemini client."""
@@ -35,7 +41,10 @@ def get_client() -> genai.Client:
         settings.validate()
         _client = genai.Client(
             api_key=settings.gemini_api_key,
-            http_options=types.HttpOptions(retry_options=RETRY_OPTIONS),
+            http_options=types.HttpOptions(
+                retry_options=RETRY_OPTIONS,
+                timeout=REQUEST_TIMEOUT_MS,
+            ),
         )
     return _client
 
