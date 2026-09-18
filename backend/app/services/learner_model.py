@@ -17,6 +17,7 @@ from app.models.learner import (
     LearnerProfile,
     LearningHistory,
     Level,
+    _match_key,
 )
 from app.models.learning import AdaptationDecision, AssessmentResult
 
@@ -40,19 +41,17 @@ def reset() -> None:
 def _normalize_concept(concept: str) -> str:
     """Key used only for MATCHING concept names, never for storage.
 
-    Concept names come from the Concept Analysis Agent, so they are model
-    output and not guaranteed stable between requests. Matching on a
-    case- and whitespace-insensitive form means 'binary search' still
-    finds an existing 'Binary Search' instead of starting a second,
-    competing record of the same concept.
-
     Stored keys keep their original display casing, so profiles already
     in memory and any API response shape are unaffected. This does not
     resolve genuinely different names for the same idea (e.g. 'Binary
     Search Algorithm'); that needs real concept identity, deliberately
     out of scope here.
+
+    Shares one implementation with ConceptLearningContext's own matching
+    so the two can never disagree about whether names refer to the same
+    concept.
     """
-    return " ".join(concept.split()).casefold()
+    return _match_key(concept)
 
 
 def find_concept_key(learner: LearnerProfile, concept: str) -> str | None:

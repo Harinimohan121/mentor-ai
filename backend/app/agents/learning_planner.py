@@ -38,15 +38,7 @@ def create_learning_plan(
     skipping foundations.
     """
     if concept_context is not None:
-        planned = " ".join(concept.concept.split()).casefold()
-        carried = " ".join(concept_context.concept.split()).casefold()
-        if planned != carried:
-            raise ValueError(
-                "concept_context is for "
-                f"{concept_context.concept!r} but the plan is for "
-                f"{concept.concept!r} — one concept's evidence must never "
-                "be used to teach another"
-            )
+        concept_context.ensure_is_about(concept.concept)
 
     prompt = (
         "Create a step-by-step learning plan for teaching this concept:\n\n"

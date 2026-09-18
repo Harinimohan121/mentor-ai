@@ -73,7 +73,9 @@ def build_learning_session(learner_id: str, prompt: str) -> LearningSession:
         concept_context=concept_context,
     )
     visual_explanation = create_visual_explanation(concept, plan)
-    assessment = create_assessment(concept, plan, visual_explanation)
+    assessment = create_assessment(
+        concept, plan, visual_explanation, concept_context=concept_context
+    )
     return LearningSession(
         concept=concept,
         plan=plan,

@@ -20,6 +20,16 @@ AdaptationAction = Literal[
 ]
 
 
+def _match_key(concept: str) -> str:
+    """Comparison form of a concept name — never used as a stored key.
+
+    Concept names are Concept Analysis Agent output and so vary in
+    casing and spacing between requests. Comparing on this form keeps
+    'binary search' and 'Binary Search' recognisable as one concept.
+    """
+    return " ".join(concept.split()).casefold()
+
+
 class ConceptProgress(BaseModel):
     """How one learner is doing on one concept."""
 
@@ -97,6 +107,22 @@ class ConceptLearningContext(BaseModel):
         default_factory=list,
         description="What Mentor decided to do after earlier attempts",
     )
+
+    def ensure_is_about(self, concept_name: str) -> None:
+        """Raise unless this evidence belongs to `concept_name`.
+
+        Agents that accept concept context call this before using it, so
+        wiring one concept's history into another concept's lesson fails
+        loudly instead of quietly teaching or testing the wrong thing.
+        Unreachable in the normal flow — it exists so a later change
+        cannot silently break the separation.
+        """
+        if _match_key(self.concept) != _match_key(concept_name):
+            raise ValueError(
+                f"concept context is for {self.concept!r} but is being used "
+                f"for {concept_name!r} — one concept's evidence must never "
+                "be used for another"
+            )
 
 
 class LearnerContext(BaseModel):

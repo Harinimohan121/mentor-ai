@@ -7,6 +7,7 @@ Two stages, deliberately separate calls:
 Stage 2's output is what the Adaptation Agent will eventually branch on.
 """
 
+from app.models.learner import ConceptLearningContext
 from app.models.learning import (
     Assessment,
     AssessmentQuestion,
@@ -48,8 +49,22 @@ def create_assessment(
     concept: ConceptAnalysis,
     plan: LearningPlan,
     visual_explanation: VisualExplanation,
+    concept_context: ConceptLearningContext | None = None,
 ) -> Assessment:
-    """Generate a question set checking understanding of a taught concept."""
+    """Generate a question set checking understanding of a taught concept.
+
+    `concept_context` is supplied only when this learner has attempted
+    this same concept before. It lets the questions check whether an
+    earlier misconception has since been resolved, which is the only way
+    Mentor finds out — a re-explanation alone proves nothing.
+
+    Omitted, the prompt is exactly the one this agent has always sent, so
+    a concept the learner is meeting for the first time is assessed as
+    before.
+    """
+    if concept_context is not None:
+        concept_context.ensure_is_about(concept.concept)
+
     prompt = (
         "Write assessment questions for a learner who has just been taught "
         "this concept:\n\n"
@@ -57,6 +72,40 @@ def create_assessment(
         f"Learning plan:\n{plan.model_dump_json(indent=2)}\n\n"
         f"Visual explanation:\n{visual_explanation.model_dump_json(indent=2)}"
     )
+
+    if concept_context is not None:
+        prompt += (
+            "\n\nRESUMED-CONCEPT ASSESSMENT CONTEXT\n"
+            "This learner has studied this concept before. What follows is "
+            "historical evidence from those earlier attempts. It describes "
+            "what was true then, NOT what the learner understands now — "
+            "they may well have resolved it since."
+            f"\n- Score at their last attempt: "
+            f"{concept_context.previous_mastery_score}"
+            f"\n- Attempts so far: {concept_context.previous_attempts}"
+        )
+        if concept_context.previous_understanding:
+            prompt += (
+                "\n- How the last attempt was graded: "
+                f"{concept_context.previous_understanding}"
+            )
+        if concept_context.previous_misconceptions:
+            prompt += (
+                "\n- Misconceptions observed previously: "
+                f"{'; '.join(concept_context.previous_misconceptions)}"
+            )
+        prompt += (
+            "\n\nUse this to decide what is worth checking again. Include "
+            "at least one question able to reveal whether an important "
+            "previous misconception has actually been resolved — a question "
+            "the learner answers differently depending on whether they now "
+            "understand it. Word such questions neutrally: never state or "
+            "hint at what the learner previously got wrong, and never imply "
+            "they are still wrong. Keep assessing the concept broadly too; "
+            "most questions should cover the concept as a whole rather than "
+            "past errors."
+        )
+
     return generate_structured(
         prompt=prompt,
         schema=Assessment,

@@ -16,6 +16,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from app.agents import assessment as assessment_agent
 from app.agents.learning_planner import create_learning_plan
 from app.models.learner import ConceptLearningContext, LearnerContext
 from app.models.learning import (
@@ -121,7 +122,9 @@ def install_stubs(concept_name="Heap"):
         captured["visual_style"] = explanation_style
         return fake_visual()
 
-    def _assessment(concept, plan, visual):
+    def _assessment(concept, plan, visual, concept_context=None):
+        captured["assessment_concept"] = concept
+        captured["assessment_concept_context"] = concept_context
         return Assessment(questions=[fake_question()])
 
     def _evaluate(concept, question, answer):
@@ -559,6 +562,164 @@ def test_concept_lookup_tolerates_casing_from_the_agent():
         f"casing must not fork a record: {list(learner.concept_progress)}"
     )
     assert learner.concept_progress["Binary Search"].attempts == 2
+
+
+# --------------------------------------------------------------------------
+# assessment receives concept context, closing the verification loop
+# --------------------------------------------------------------------------
+
+def test_assessment_gets_no_concept_context_for_a_new_concept():
+    """Test 1 — Heap is new, so nothing from Binary Search reaches it."""
+    reset()
+    seed_binary_search("L001")
+    install_stubs("Heap")
+
+    orchestrator.build_learning_session("L001", "Explain heaps")
+
+    assert captured["assessment_concept_context"] is None
+    assert captured["assessment_concept"].concept == "Heap"
+
+
+def test_assessment_gets_concept_context_for_a_resumed_concept():
+    """Test 2 — the historical misconception reaches the assessment."""
+    reset()
+    seed_binary_search("L001")
+    install_stubs("Binary Search")
+
+    orchestrator.build_learning_session("L001", "Explain binary search again")
+
+    ctx = captured["assessment_concept_context"]
+    assert ctx is not None, "a resumed concept must supply assessment context"
+    assert ctx.concept == "Binary Search"
+    assert ctx.previous_misconceptions == ["Does not understand sortedness"]
+    assert ctx.previous_understanding == "struggling"
+
+    # planner and assessment are given the same evidence
+    assert ctx == captured["plan_concept_context"]
+
+
+def test_assessment_context_carries_no_other_concepts_evidence():
+    """Test 3 — Heap evidence must not reach a Binary Search assessment."""
+    reset()
+    seed_binary_search("L001")
+    seed_heap("L001")
+    install_stubs("Binary Search")
+
+    orchestrator.build_learning_session("L001", "Explain binary search")
+
+    dumped = captured["assessment_concept_context"].model_dump_json()
+    assert "sortedness" in dumped
+    assert "0.9" not in dumped, "Heap mastery must not reach the assessment"
+    assert "sift" not in dumped.lower(), "Heap misconception must not reach it"
+
+
+def test_assessment_prompt_frames_misconceptions_as_historical():
+    """Test 4 — the built prompt separates past evidence from present state.
+
+    Builds the real prompt by intercepting the Gemini call, so no request
+    is made. Checks the distinction is stated, not exact phrasing.
+    """
+    reset()
+    seed_binary_search("L001")
+    ctx = learner_model.build_concept_context("L001", "Binary Search")
+
+    sent = {}
+
+    def _capture(prompt, schema, system_instruction=None):
+        sent["prompt"] = prompt
+        sent["system_instruction"] = system_instruction
+        return Assessment(questions=[fake_question()])
+
+    original = assessment_agent.generate_structured
+    assessment_agent.generate_structured = _capture
+    try:
+        assessment_agent.create_assessment(
+            fake_concept("Binary Search"), fake_plan(), fake_visual(),
+            concept_context=ctx,
+        )
+        with_context = sent["prompt"]
+
+        assessment_agent.create_assessment(
+            fake_concept("Binary Search"), fake_plan(), fake_visual()
+        )
+        without_context = sent["prompt"]
+    finally:
+        assessment_agent.generate_structured = original
+
+    lowered = with_context.lower()
+    assert "historical" in lowered
+    assert "not what the learner understands now" in lowered
+    assert "resolved" in lowered
+    assert "never imply" in lowered or "still wrong" in lowered
+    assert "Does not understand sortedness" in with_context
+
+    # a new concept is assessed exactly as before
+    assert "sortedness" not in without_context
+    assert "RESUMED-CONCEPT" not in without_context
+    assert sent["system_instruction"] == (
+        assessment_agent.GENERATE_SYSTEM_INSTRUCTION
+    ), "the system instruction must be unchanged in both cases"
+
+
+def test_assessment_refuses_another_concepts_evidence():
+    """The shared guard applies to the assessment agent too."""
+    reset()
+    seed_binary_search("L001")
+    binary_ctx = learner_model.build_concept_context("L001", "Binary Search")
+
+    try:
+        assessment_agent.create_assessment(
+            fake_concept("Heap"), fake_plan(), fake_visual(),
+            concept_context=binary_ctx,
+        )
+    except ValueError as exc:
+        assert "Binary Search" in str(exc) and "Heap" in str(exc)
+    else:
+        raise AssertionError("assessment must reject a mismatched context")
+
+
+def test_learn_stays_side_effect_free_for_a_resumed_concept():
+    """Test 5 — generating an assessment must not record evidence."""
+    reset()
+    seed_binary_search("L001")
+    install_stubs("Binary Search")
+
+    before = learner_model.get_or_create_learner("L001").model_copy(deep=True)
+
+    orchestrator.build_learning_session("L001", "Explain binary search again")
+
+    after = learner_model.get_or_create_learner("L001")
+    assert after == before, "/learn must not touch learner evidence"
+    assert after.concept_progress["Binary Search"].attempts == 1
+    assert after.concept_progress["Binary Search"].mastery_score == 0.3
+    assert after.concept_progress["Binary Search"].misconceptions == [
+        "Does not understand sortedness"
+    ]
+    assert len(after.learning_history) == 1
+    assert after.current_level == "beginner"
+
+
+def test_respond_still_records_evidence_after_a_resumed_lesson():
+    """Test 6 — the update path is unaffected by the assessment change."""
+    reset()
+    seed_binary_search("L001")
+    install_stubs("Binary Search")
+
+    session = orchestrator.build_learning_session("L001", "Explain binary search")
+    captured["stub_result"] = fake_result(0.8, "mastered")
+    captured["stub_decision"] = fake_decision(
+        action="increase_difficulty", difficulty="intermediate"
+    )
+    outcome = orchestrator.process_learner_answer(
+        "L001", session.concept, session.plan, session.visual_explanation,
+        session.assessment.questions[0], "a much better answer",
+    )
+
+    progress = outcome.learner.concept_progress["Binary Search"]
+    assert progress.attempts == 2
+    assert progress.mastery_score == 0.8
+    assert len(outcome.learner.learning_history) == 2
+    assert list(outcome.learner.concept_progress) == ["Binary Search"]
 
 
 if __name__ == "__main__":
