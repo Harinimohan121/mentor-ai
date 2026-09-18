@@ -10,6 +10,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from app.models.learner import LearnerProfile
+
 
 class ConceptAnalysis(BaseModel):
     """Output of the Concept Analysis Agent: what the learner needs to understand."""
@@ -198,6 +200,9 @@ class AdaptationOutcome(BaseModel):
 
     result: AssessmentResult
     decision: AdaptationDecision
+    learner: LearnerProfile = Field(
+        description="The learner's profile after recording this attempt"
+    )
     next_visual_explanation: VisualExplanation | None = Field(
         default=None,
         description=(

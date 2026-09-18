@@ -1,5 +1,5 @@
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.agents.adaptation import decide_adaptation
 from app.agents.assessment import create_assessment, evaluate_answer
@@ -91,9 +91,13 @@ class RespondRequest(BaseModel):
     """The learner's answer, plus the session context it belongs to.
 
     The client passes back what /learn already gave it, which is what lets
-    the orchestrator stay stateless.
+    the request itself stay stateless — the only server-side state is the
+    learner model, keyed by learner_id.
     """
 
+    learner_id: str = Field(
+        description="Temporary identifier, e.g. 'L001'. No authentication yet."
+    )
     concept: ConceptAnalysis
     plan: LearningPlan
     visual_explanation: VisualExplanation
@@ -103,9 +107,10 @@ class RespondRequest(BaseModel):
 
 @app.post("/learn/respond", response_model=AdaptationOutcome)
 def respond(request: RespondRequest):
-    """Grade the learner's answer and decide what Mentor should change next."""
+    """Grade the learner's answer, decide what changes, and update their profile."""
     try:
         return process_learner_answer(
+            request.learner_id,
             request.concept,
             request.plan,
             request.visual_explanation,

@@ -6,7 +6,12 @@ Two phases, because adapting requires something to adapt to:
                               (the learner has not answered anything yet)
 
   process_learner_answer()    Evaluate -> Adapt -> (re-explain if asked)
+                              -> record against the learner model
                               (runs once the learner submits an answer)
+
+Only the respond phase touches the learner model: asking to be taught
+something says nothing about what the learner knows, so /learn records
+nothing. The evidence comes from an answer.
 
 Deliberately stateless: nothing here remembers a learner between calls, so
 there is no attempt counter and no re-explain loop yet. The Adaptation
@@ -31,6 +36,7 @@ from app.models.learning import (
     LearningSession,
     VisualExplanation,
 )
+from app.services.learner_model import update_learner_from_result
 
 
 def build_learning_session(prompt: str) -> LearningSession:
@@ -48,18 +54,20 @@ def build_learning_session(prompt: str) -> LearningSession:
 
 
 def process_learner_answer(
+    learner_id: str,
     concept: ConceptAnalysis,
     plan: LearningPlan,
     visual_explanation: VisualExplanation,
     question: AssessmentQuestion,
     answer: str,
 ) -> AdaptationOutcome:
-    """Grade the learner's answer, decide what to change, then act on it.
+    """Grade the learner's answer, decide what to change, act, and remember.
 
     The Adaptation Agent only decides; interpreting its decision happens
     here. re_explain routes back through the Visual Explanation Agent,
     carrying the style and misconception the decision asked for — so the
-    agent that makes explanations still makes this one.
+    agent that makes explanations still makes this one. The learner model
+    then records the evidence; no agent knows learners exist.
     """
     result = evaluate_answer(concept, question, answer)
     decision = decide_adaptation(concept, plan, visual_explanation, result)
@@ -74,8 +82,17 @@ def process_learner_answer(
             difficulty=decision.difficulty,
         )
 
+    learner = update_learner_from_result(
+        learner_id=learner_id,
+        concept=concept.concept,
+        assessment_result=result,
+        adaptation_decision=decision,
+        explanation_style=plan.explanation_style,
+    )
+
     return AdaptationOutcome(
         result=result,
         decision=decision,
+        learner=learner,
         next_visual_explanation=next_visual_explanation,
     )
