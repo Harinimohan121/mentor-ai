@@ -15,6 +15,148 @@ SYSTEM_INSTRUCTION = (
 )
 
 
+def _learner_wide_block(learner_context: LearnerContext) -> str:
+    """How this learner has learned OTHER concepts.
+
+    Labelled separately from concept history so the model cannot read
+    general experience as knowledge of the concept being planned.
+    """
+    block = (
+        "\n\nLEARNER-WIDE CONTEXT"
+        "\nHow this learner has learned OTHER concepts. Use it to choose a "
+        "teaching approach. It says nothing about the concept above — "
+        "unless a concept-specific section follows, treat that concept as "
+        "new to them and do not skip its prerequisites."
+        f"\n- Overall level: {learner_context.current_level}"
+    )
+    if learner_context.concepts_studied:
+        block += (
+            "\n- Other concepts they have studied: "
+            f"{', '.join(learner_context.concepts_studied)}"
+        )
+    if learner_context.styles_that_led_to_mastery:
+        block += (
+            "\n- Styles that previously led them to mastery: "
+            f"{', '.join(learner_context.styles_that_led_to_mastery)}"
+        )
+    if learner_context.styles_that_led_to_struggling:
+        block += (
+            "\n- Styles they previously struggled with: "
+            f"{', '.join(learner_context.styles_that_led_to_struggling)}"
+        )
+    if learner_context.explanation_styles_used:
+        block += (
+            "\n- Styles they have already seen: "
+            f"{', '.join(learner_context.explanation_styles_used)}"
+        )
+    return block
+
+
+def _concept_history_block(concept_context: ConceptLearningContext) -> str:
+    """What this learner has already done on THIS concept.
+
+    Only ever rendered when such history exists, so a concept the learner
+    has never attempted gets no section at all and nothing can be
+    invented about it.
+    """
+    block = (
+        "\n\nCONCEPT-SPECIFIC HISTORICAL CONTEXT"
+        "\nThis learner has attempted THIS concept before. Everything "
+        "below was recorded by the system from earlier attempts. Treat it "
+        "as evidence for planning, not as a certain statement of what the "
+        "learner understands right now."
+        "\n- Mastery estimate after their last attempt: "
+        f"{concept_context.previous_mastery_score}"
+        f"\n- Attempts so far: {concept_context.previous_attempts}"
+    )
+    if concept_context.previous_understanding:
+        block += (
+            "\n- How the last attempt was graded: "
+            f"{concept_context.previous_understanding}"
+        )
+    if concept_context.active_misconceptions:
+        block += (
+            "\n- Misconceptions observed and not yet disproved: "
+            f"{'; '.join(concept_context.active_misconceptions)}"
+        )
+    if concept_context.resolved_misconceptions:
+        block += (
+            "\n- Misconceptions a later targeted check showed were cleared: "
+            f"{'; '.join(concept_context.resolved_misconceptions)}"
+        )
+    if concept_context.previous_explanation_strategies:
+        block += (
+            "\n- Teaching styles already tried on this concept: "
+            f"{', '.join(concept_context.previous_explanation_strategies)}"
+        )
+    if concept_context.previous_adaptation_actions:
+        block += (
+            "\n- What Mentor decided after those attempts: "
+            f"{', '.join(concept_context.previous_adaptation_actions)}"
+        )
+    return block
+
+
+def _how_to_use_the_evidence(concept_context: ConceptLearningContext) -> str:
+    """Turn the recorded evidence into planning guidance.
+
+    The mastery bands are working heuristics for this system, not
+    validated educational measurements, and the prompt says so — a
+    number near a boundary should not be read as a verdict.
+
+    Strategy advice is conditional rather than blanket: a style that
+    preceded struggling is a reason to try something else, while one that
+    preceded mastery is a reason it suits this learner. A flat 'use a
+    different style' rule would push the planner away from an approach
+    already shown to work.
+    """
+    guidance = (
+        "\n\nHOW TO USE THIS EVIDENCE"
+        "\nThe bands below are working heuristics for this system, not "
+        "validated educational measurements. Weigh the whole picture "
+        "rather than treating any single number as a verdict."
+        "\n- Mastery around 0.4 or below suggests substantial difficulty: "
+        "break the concept into smaller steps, lead with concrete "
+        "examples, revisit the prerequisites, and reduce abstraction."
+        "\n- Mastery roughly between 0.4 and 0.8 suggests partial "
+        "understanding: target the specific gaps and include guided "
+        "practice rather than re-teaching everything from scratch."
+        "\n- Mastery around 0.8 or above suggests solid understanding: "
+        "avoid repeating what they have already demonstrated, and move "
+        "toward application or a more demanding treatment."
+        "\n- Do not skip foundational steps merely because a previous "
+        "score was high."
+    )
+    if concept_context.active_misconceptions:
+        guidance += (
+            "\n- The misconceptions listed as not yet disproved are the "
+            "most useful signal here: design steps that confront the "
+            "underlying idea directly. Do not assume the learner still "
+            "holds them — they may have moved on — but make the point "
+            "clearly enough that the next assessment can settle it."
+        )
+    if concept_context.resolved_misconceptions:
+        guidance += (
+            "\n- The misconceptions listed as cleared are history, not "
+            "current errors. Do not re-teach them as though the learner "
+            "still holds them; move forward instead."
+        )
+    if concept_context.previous_explanation_strategies:
+        guidance += (
+            "\n- Where a style already tried on this concept was followed "
+            "by struggling, treat that as a reason to try a different "
+            "approach. Where a style was followed by mastery, treat it as "
+            "evidence that approach suits this learner and reusing it is "
+            "reasonable."
+        )
+    guidance += (
+        "\n\nPlan the next attempt from this evidence. The plan is for the "
+        "learner to work through, so do not quote the recorded history or "
+        "tell them what they previously got wrong."
+    )
+    return guidance
+
+
 def create_learning_plan(
     concept: ConceptAnalysis,
     learner_context: LearnerContext | None = None,
@@ -46,80 +188,11 @@ def create_learning_plan(
     )
 
     if learner_context is not None and learner_context.has_prior_experience():
-        prompt += (
-            "\n\nThis learner has studied other concepts with Mentor before. "
-            "The following describes HOW they have learned in the past, not "
-            "what they already know about the concept above — treat the "
-            "concept above as entirely new to them and do not skip its "
-            "prerequisites:"
-            f"\n- Overall level: {learner_context.current_level}"
-        )
-        if learner_context.concepts_studied:
-            prompt += (
-                "\n- Other concepts they have studied: "
-                f"{', '.join(learner_context.concepts_studied)}"
-            )
-        if learner_context.styles_that_led_to_mastery:
-            prompt += (
-                "\n- Teaching styles that previously led them to mastery: "
-                f"{', '.join(learner_context.styles_that_led_to_mastery)}"
-            )
-        if learner_context.styles_that_led_to_struggling:
-            prompt += (
-                "\n- Teaching styles they previously struggled with: "
-                f"{', '.join(learner_context.styles_that_led_to_struggling)}"
-            )
-        if learner_context.explanation_styles_used:
-            prompt += (
-                "\n- Styles they have already seen: "
-                f"{', '.join(learner_context.explanation_styles_used)}"
-            )
+        prompt += _learner_wide_block(learner_context)
 
     if concept_context is not None:
-        prompt += (
-            "\n\nThis learner has attempted THIS concept before. What "
-            "follows is a record of what happened last time, not a "
-            "statement of what they know now:"
-            f"\n- Score at their last attempt: "
-            f"{concept_context.previous_mastery_score}"
-            f"\n- Attempts so far: {concept_context.previous_attempts}"
-        )
-        if concept_context.previous_understanding:
-            prompt += (
-                "\n- How the last attempt was graded: "
-                f"{concept_context.previous_understanding}"
-            )
-        if concept_context.active_misconceptions:
-            prompt += (
-                "\n- Misconceptions seen earlier and not yet disproved: "
-                f"{'; '.join(concept_context.active_misconceptions)}"
-            )
-        if concept_context.resolved_misconceptions:
-            prompt += (
-                "\n- Misconceptions a later answer showed they had cleared "
-                f"(no need to dwell on these): "
-                f"{'; '.join(concept_context.resolved_misconceptions)}"
-            )
-        if concept_context.previous_explanation_strategies:
-            prompt += (
-                "\n- Teaching styles already tried on this concept: "
-                f"{', '.join(concept_context.previous_explanation_strategies)}"
-            )
-        if concept_context.previous_adaptation_actions:
-            prompt += (
-                "\n- What Mentor decided after those attempts: "
-                f"{', '.join(concept_context.previous_adaptation_actions)}"
-            )
-        prompt += (
-            "\n\nPlan the next attempt accordingly. Build in a step that "
-            "checks or reinforces each area they previously struggled "
-            "with, but do NOT assume they still hold those "
-            "misconceptions — they may have since been resolved, and the "
-            "new assessment is what will establish where they actually "
-            "stand. Equally, do not skip foundational steps merely "
-            "because the previous score was high. Prefer an approach "
-            "that differs from the styles already tried above."
-        )
+        prompt += _concept_history_block(concept_context)
+        prompt += _how_to_use_the_evidence(concept_context)
 
     return generate_structured(
         prompt=prompt,

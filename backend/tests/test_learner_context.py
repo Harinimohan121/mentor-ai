@@ -886,6 +886,9 @@ def test_respond_still_records_evidence_after_a_resumed_lesson():
 # --------------------------------------------------------------------------
 
 SORTEDNESS = "Does not understand sortedness"
+SORTEDNESS_LONG = (
+    "Previously struggled to understand why sorted ordering is required"
+)
 
 
 def record_for(learner_id, concept, text):
@@ -1143,24 +1146,8 @@ def test_assessment_prompt_lists_only_active_misconceptions():
 # PART A - concept_id must not reach Gemini
 # --------------------------------------------------------------------------
 
-def capture_prompt(module, call):
-    """Run `call` with the module's Gemini call intercepted; return the prompt."""
-    sent = {}
-
-    def _capture(prompt, schema, system_instruction=None):
-        sent["prompt"] = prompt
-        return sent["return_value"]
-
-    original = module.generate_structured
-    module.generate_structured = _capture
-    try:
-        sent["return_value"] = call(_capture)
-    finally:
-        module.generate_structured = original
-    return sent["prompt"]
-
-
-def planner_prompt(**kwargs):
+def planner_prompt(concept="Binary Search", **kwargs):
+    """Capture the prompt the planner would send, without sending it."""
     sent = {}
 
     def _capture(prompt, schema, system_instruction=None):
@@ -1170,7 +1157,7 @@ def planner_prompt(**kwargs):
     original = planner_agent.generate_structured
     planner_agent.generate_structured = _capture
     try:
-        planner_agent.create_learning_plan(fake_concept("Binary Search"), **kwargs)
+        planner_agent.create_learning_plan(fake_concept(concept), **kwargs)
     finally:
         planner_agent.generate_structured = original
     return sent["prompt"]
@@ -1492,6 +1479,242 @@ def test_respond_end_to_end_updates_mastery_by_the_formula():
     assert progress.misconceptions[0].status == "resolved"
     assert outcome.decision.action == "increase_difficulty"
     assert outcome.next_visual_explanation is None
+
+
+# --------------------------------------------------------------------------
+# evidence-driven planning
+# --------------------------------------------------------------------------
+
+def experienced_learner_context():
+    return LearnerContext(
+        current_level="beginner",
+        concepts_studied=["Heap"],
+        explanation_styles_used=["visual step-by-step"],
+        styles_that_led_to_mastery=[],
+        styles_that_led_to_struggling=["visual step-by-step"],
+    )
+
+
+def concept_history(
+    mastery=0.30, attempts=2, active=(), resolved=(),
+    strategies=("visual step-by-step",), understanding="struggling",
+    actions=("re_explain",), concept="Binary Search",
+):
+    return ConceptLearningContext(
+        concept_id=concept_id_for(concept),
+        concept=concept,
+        previous_mastery_score=mastery,
+        previous_attempts=attempts,
+        active_misconceptions=list(active),
+        resolved_misconceptions=list(resolved),
+        previous_explanation_strategies=list(strategies),
+        previous_understanding=understanding,
+        previous_adaptation_actions=list(actions),
+    )
+
+
+def test_new_concept_prompt_invents_no_concept_history():
+    """Tests 1 and 8 — general experience must not become concept history."""
+    prompt = planner_prompt(learner_context=experienced_learner_context())
+
+    assert "LEARNER-WIDE CONTEXT" in prompt
+    assert "CONCEPT-SPECIFIC HISTORICAL CONTEXT" not in prompt
+    assert "HOW TO USE THIS EVIDENCE" not in prompt
+
+    for invented in ("Mastery estimate", "Attempts so far",
+                     "not yet disproved", "already tried on this concept",
+                     "attempted THIS concept before"):
+        assert invented not in prompt, invented
+
+    # and the learner-wide block says it is not concept knowledge
+    assert "says nothing about the concept above" in prompt
+
+
+def test_a_brand_new_learner_gets_no_context_sections_at_all():
+    """Backward compatibility: both contexts omitted still plans."""
+    bare = planner_prompt()
+    assert "LEARNER-WIDE CONTEXT" not in bare
+    assert "CONCEPT-SPECIFIC HISTORICAL CONTEXT" not in bare
+    assert "Binary Search" in bare
+
+
+def test_low_mastery_supplies_evidence_and_scaffolding_guidance():
+    """Test 2."""
+    prompt = planner_prompt(concept_context=concept_history(mastery=0.30,
+                                                            attempts=2))
+    assert "CONCEPT-SPECIFIC HISTORICAL CONTEXT" in prompt
+    assert "0.3" in prompt
+    assert "Attempts so far: 2" in prompt
+    assert "struggling" in prompt
+
+    assert "HOW TO USE THIS EVIDENCE" in prompt
+    assert "smaller steps" in prompt
+    assert "concrete examples" in prompt
+    assert "prerequisites" in prompt
+
+    # thresholds are presented as heuristics, not measurements
+    assert "not validated educational measurements" in prompt
+
+
+def test_high_mastery_guidance_pushes_toward_challenge():
+    prompt = planner_prompt(concept_context=concept_history(
+        mastery=0.90, understanding="mastered", actions=("increase_difficulty",)
+    ))
+    assert "0.9" in prompt
+    assert "avoid repeating what they have already demonstrated" in prompt.lower()
+    assert "more demanding treatment" in prompt
+    assert "Do not skip foundational steps" in prompt
+
+
+def test_active_misconception_is_supplied_and_targeted():
+    """Test 3."""
+    prompt = planner_prompt(concept_context=concept_history(
+        active=[SORTEDNESS_LONG]
+    ))
+    assert SORTEDNESS_LONG in prompt
+    assert "not yet disproved" in prompt
+    assert "confront the underlying idea" in prompt
+    assert "Do not assume the learner still holds them" in prompt
+
+
+def test_resolved_misconception_is_not_framed_as_active():
+    """Test 4."""
+    prompt = planner_prompt(concept_context=concept_history(
+        active=[], resolved=[SORTEDNESS_LONG], understanding="mastered",
+    ))
+    assert SORTEDNESS_LONG in prompt
+    assert "were cleared" in prompt
+    assert "history, not current errors" in prompt
+    assert "move forward" in prompt
+
+    # the active-misconception instruction must be absent entirely
+    assert "not yet disproved" not in prompt
+    assert "confront the underlying idea" not in prompt
+
+
+def test_struggling_strategy_prompts_consideration_of_alternatives():
+    """Test 5."""
+    prompt = planner_prompt(
+        learner_context=experienced_learner_context(),
+        concept_context=concept_history(strategies=["visual step-by-step"]),
+    )
+    assert "Styles they previously struggled with: visual step-by-step" in prompt
+    assert "already tried on this concept: visual step-by-step" in prompt
+    assert "reason to try a different approach" in prompt
+
+
+def test_successful_strategy_is_offered_as_a_positive_signal():
+    """Test 6 — a style that worked must not be blanket-discouraged."""
+    context = LearnerContext(
+        current_level="intermediate",
+        concepts_studied=["Heap"],
+        explanation_styles_used=["concrete examples"],
+        styles_that_led_to_mastery=["concrete examples"],
+        styles_that_led_to_struggling=[],
+    )
+    prompt = planner_prompt(
+        learner_context=context,
+        concept_context=concept_history(strategies=["concrete examples"],
+                                        mastery=0.85,
+                                        understanding="mastered"),
+    )
+    assert "Styles that previously led them to mastery: concrete examples" in prompt
+    assert "reusing it is" in prompt
+    assert "evidence that approach suits this learner" in prompt
+
+
+def test_planner_prompt_does_not_leak_history_to_the_learner():
+    """The plan is learner-facing; recorded history must stay behind it."""
+    prompt = planner_prompt(concept_context=concept_history(
+        active=[SORTEDNESS_LONG]
+    ))
+    assert "do not quote the recorded history" in prompt
+    assert "what they previously got wrong" in prompt
+
+
+def test_cross_concept_evidence_never_reaches_another_concepts_plan():
+    """Test 7 — Binary Search history must not appear in a Heap plan."""
+    reset()
+    answer_attempt(concept="Binary Search", demonstrated=[SORTEDNESS], score=0.3)
+
+    learner_ctx = learner_model.build_learner_context("L001")
+    heap_ctx = learner_model.build_concept_context("L001", "heap")
+    assert heap_ctx is None, "Heap was never attempted"
+
+    prompt = planner_prompt(
+        concept="Heap", learner_context=learner_ctx, concept_context=heap_ctx
+    )
+
+    assert "CONCEPT-SPECIFIC HISTORICAL CONTEXT" not in prompt
+    assert SORTEDNESS not in prompt, "another concept's misconception leaked"
+    assert "0.3" not in prompt, "another concept's mastery leaked"
+    assert "Heap" in prompt
+
+
+def test_planner_prompt_keeps_the_concept_id_boundary():
+    """Test 9 — teaching fields present, internal id absent."""
+    prompt = planner_prompt(
+        learner_context=experienced_learner_context(),
+        concept_context=concept_history(active=[SORTEDNESS_LONG]),
+    )
+    assert "binary_search" not in prompt
+    assert "concept_id" not in prompt
+    for field in ("concept", "difficulty", "prerequisites", "subtopics",
+                  "learning_objective"):
+        assert f'"{field}"' in prompt, field
+
+
+def test_two_learner_histories_produce_materially_different_prompts():
+    """The anti-fake-personalization test.
+
+    If learner evidence were merely passed around and ignored, a
+    struggling learner and a mastering learner would get the same
+    planning instructions. They must not.
+    """
+    struggling = planner_prompt(
+        learner_context=LearnerContext(
+            current_level="beginner",
+            concepts_studied=["Binary Search"],
+            explanation_styles_used=["visual step-by-step"],
+            styles_that_led_to_mastery=[],
+            styles_that_led_to_struggling=["visual step-by-step"],
+        ),
+        concept_context=concept_history(
+            mastery=0.25, attempts=3, active=[SORTEDNESS_LONG],
+            strategies=["visual step-by-step"], understanding="struggling",
+            actions=["re_explain"],
+        ),
+    )
+    mastering = planner_prompt(
+        learner_context=LearnerContext(
+            current_level="intermediate",
+            concepts_studied=["Binary Search"],
+            explanation_styles_used=["visual step-by-step"],
+            styles_that_led_to_mastery=["visual step-by-step"],
+            styles_that_led_to_struggling=[],
+        ),
+        concept_context=concept_history(
+            mastery=0.90, attempts=1, active=[], resolved=[SORTEDNESS_LONG],
+            strategies=["visual step-by-step"], understanding="mastered",
+            actions=["increase_difficulty"],
+        ),
+    )
+
+    assert struggling != mastering
+
+    # the evidence itself differs
+    assert "0.25" in struggling and "0.25" not in mastering
+    assert "0.9" in mastering and "0.9" not in struggling
+    assert "Attempts so far: 3" in struggling
+    assert "Attempts so far: 1" in mastering
+
+    # and so do the instructions derived from it
+    assert "confront the underlying idea" in struggling
+    assert "confront the underlying idea" not in mastering
+    assert "history, not current errors" in mastering
+    assert "history, not current errors" not in struggling
+    assert "re_explain" in struggling
+    assert "increase_difficulty" in mastering
 
 
 if __name__ == "__main__":
