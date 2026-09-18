@@ -46,7 +46,7 @@ def decide_adaptation(
     """Decide what Mentor should change, based on how the learner performed."""
     prompt = (
         "Decide what Mentor should do next for this learner.\n\n"
-        f"Concept taught:\n{concept.model_dump_json(indent=2)}\n\n"
+        f"Concept taught:\n{concept.for_prompt()}\n\n"
         f"Plan used:\n{plan.model_dump_json(indent=2)}\n\n"
         "Visual explanation already shown (style to move away from if "
         f"re-explaining):\n{visual_explanation.model_dump_json(indent=2)}\n\n"

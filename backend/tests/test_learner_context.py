@@ -16,7 +16,10 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from app.agents import adaptation as adaptation_agent
 from app.agents import assessment as assessment_agent
+from app.agents import learning_planner as planner_agent
+from app.agents import visual_explanation as visual_agent
 from app.agents.learning_planner import create_learning_plan
 from app.models.identity import concept_id_for
 from app.models.learner import ConceptLearningContext, LearnerContext
@@ -482,7 +485,8 @@ def test_assessing_a_resumed_concept_updates_the_same_progress():
 
     progress = outcome.learner.concept_progress["binary_search"]
     assert progress.attempts == 2
-    assert progress.mastery_score == 0.8
+    # blended, not replaced: 0.6*0.8 + 0.4*0.3
+    assert progress.mastery_score == 0.6
     assert len(outcome.learner.learning_history) == 2
 
 
@@ -505,7 +509,7 @@ def test_other_concepts_untouched_after_resumption():
         session.assessment.questions[0], "better answer",
     )
 
-    assert outcome.learner.concept_progress["binary_search"].mastery_score == 0.8
+    assert outcome.learner.concept_progress["binary_search"].mastery_score == 0.6
     assert outcome.learner.concept_progress["heap"] == heap_before
     assert outcome.learner.concept_progress["heap"].mastery_score == 0.9
 
@@ -647,7 +651,8 @@ def test_equivalent_formatting_does_not_fork_history():
     )
     progress = learner.concept_progress["binary_search"]
     assert progress.attempts == 2
-    assert progress.mastery_score == 0.7
+    # blended: 0.6*0.7 + 0.4*0.3
+    assert progress.mastery_score == 0.54
     assert progress.concept == "Binary Search", (
         "the first display name should be kept"
     )
@@ -870,7 +875,8 @@ def test_respond_still_records_evidence_after_a_resumed_lesson():
 
     progress = outcome.learner.concept_progress["binary_search"]
     assert progress.attempts == 2
-    assert progress.mastery_score == 0.8
+    # blended, not replaced: 0.6*0.8 + 0.4*0.3
+    assert progress.mastery_score == 0.6
     assert len(outcome.learner.learning_history) == 2
     assert list(outcome.learner.concept_progress) == ["binary_search"]
 
@@ -1131,6 +1137,361 @@ def test_assessment_prompt_lists_only_active_misconceptions():
         "a resolved misconception is not a current gap to probe"
     )
     assert "copied EXACTLY" in sent["prompt"]
+
+
+# --------------------------------------------------------------------------
+# PART A - concept_id must not reach Gemini
+# --------------------------------------------------------------------------
+
+def capture_prompt(module, call):
+    """Run `call` with the module's Gemini call intercepted; return the prompt."""
+    sent = {}
+
+    def _capture(prompt, schema, system_instruction=None):
+        sent["prompt"] = prompt
+        return sent["return_value"]
+
+    original = module.generate_structured
+    module.generate_structured = _capture
+    try:
+        sent["return_value"] = call(_capture)
+    finally:
+        module.generate_structured = original
+    return sent["prompt"]
+
+
+def planner_prompt(**kwargs):
+    sent = {}
+
+    def _capture(prompt, schema, system_instruction=None):
+        sent["prompt"] = prompt
+        return fake_plan()
+
+    original = planner_agent.generate_structured
+    planner_agent.generate_structured = _capture
+    try:
+        planner_agent.create_learning_plan(fake_concept("Binary Search"), **kwargs)
+    finally:
+        planner_agent.generate_structured = original
+    return sent["prompt"]
+
+
+def assessment_prompt(**kwargs):
+    sent = {}
+
+    def _capture(prompt, schema, system_instruction=None):
+        sent["prompt"] = prompt
+        return Assessment(questions=[fake_question()])
+
+    original = assessment_agent.generate_structured
+    assessment_agent.generate_structured = _capture
+    try:
+        assessment_agent.create_assessment(
+            fake_concept("Binary Search"), fake_plan(), fake_visual(), **kwargs
+        )
+    finally:
+        assessment_agent.generate_structured = original
+    return sent["prompt"]
+
+
+def test_planner_prompt_omits_the_internal_concept_id():
+    """Test A — the planner gets the readable name, not the storage key."""
+    prompt = planner_prompt()
+    assert "Binary Search" in prompt
+    assert "binary_search" not in prompt
+    assert "concept_id" not in prompt
+
+
+def test_assessment_prompt_omits_the_internal_concept_id():
+    """Test B — same boundary for the assessment agent."""
+    prompt = assessment_prompt()
+    assert "Binary Search" in prompt
+    assert "binary_search" not in prompt
+    assert "concept_id" not in prompt
+
+
+def test_every_agent_that_sends_a_concept_omits_its_id():
+    """The boundary holds for all five prompt sites, not just two."""
+    concept = fake_concept("Binary Search")
+    sent = {}
+
+    def _capture(prompt, schema, system_instruction=None):
+        sent.setdefault("prompts", []).append(prompt)
+        return sent["value"]
+
+    cases = [
+        (planner_agent, fake_plan(),
+         lambda: planner_agent.create_learning_plan(concept)),
+        (visual_agent, fake_visual(),
+         lambda: visual_agent.create_visual_explanation(concept, fake_plan())),
+        (assessment_agent, Assessment(questions=[fake_question()]),
+         lambda: assessment_agent.create_assessment(
+             concept, fake_plan(), fake_visual())),
+        (assessment_agent, fake_result(),
+         lambda: assessment_agent.evaluate_answer(
+             concept, fake_question(), "an answer")),
+        (adaptation_agent, fake_decision(),
+         lambda: adaptation_agent.decide_adaptation(
+             concept, fake_plan(), fake_visual(), fake_result())),
+    ]
+    for module, value, call in cases:
+        sent["value"] = value
+        original = module.generate_structured
+        module.generate_structured = _capture
+        try:
+            call()
+        finally:
+            module.generate_structured = original
+
+    assert len(sent["prompts"]) == 5
+    for prompt in sent["prompts"]:
+        assert "Binary Search" in prompt
+        assert "binary_search" not in prompt, prompt[:200]
+        assert "concept_id" not in prompt
+
+
+def test_for_prompt_keeps_the_teaching_fields():
+    """Excluding the id must not strip anything an agent needs."""
+    rendered = fake_concept("Binary Search").for_prompt()
+    for field in ("concept", "difficulty", "prerequisites", "subtopics",
+                  "learning_objective"):
+        assert f'"{field}"' in rendered, field
+    assert "concept_id" not in rendered
+
+
+def test_concept_id_is_still_on_the_model():
+    """The boundary is about prompts; the field itself stays."""
+    concept = fake_concept("Binary Search")
+    assert concept.concept_id == "binary_search"
+    assert "concept_id" in concept.model_dump_json()
+
+
+# --------------------------------------------------------------------------
+# PART B - mastery as accumulated evidence
+# --------------------------------------------------------------------------
+
+def mastery_after(scores, learner_id="M001", concept="Binary Search"):
+    """Apply a series of scores and return the resulting mastery."""
+    for score in scores:
+        update_learner_from_result(
+            learner_id, fake_concept(concept),
+            fake_result(score, "partial"), fake_decision(),
+            explanation_style="visual step-by-step",
+        )
+    return learner_model.get_or_create_learner(
+        learner_id
+    ).concept_progress[concept_id_for(concept)].mastery_score
+
+
+def test_first_attempt_sets_mastery_to_the_score():
+    """Test 1 — no prior evidence, so nothing to blend with."""
+    reset()
+    assert mastery_after([0.60]) == 0.60
+
+
+def test_no_evidence_means_no_progress_not_half_mastery():
+    """A concept never attempted has no record at all."""
+    reset()
+    learner = learner_model.get_or_create_learner("M001")
+    assert learner.concept_progress == {}
+    assert learner_model.build_concept_context("M001", "binary_search") is None
+
+
+def test_improvement_blends_toward_the_new_score():
+    """Test 2 — 0.6*0.90 + 0.4*0.40 = 0.70."""
+    reset()
+    assert mastery_after([0.40, 0.90]) == 0.70
+
+
+def test_regression_pulls_mastery_down_without_erasing_history():
+    """Test 3 — 0.6*0.30 + 0.4*0.90 = 0.54, not 0.30."""
+    reset()
+    assert mastery_after([0.90, 0.30]) == 0.54
+
+
+def test_repeated_strong_performance_climbs_gradually():
+    """Test 4 — approaches the demonstrated level over attempts."""
+    reset()
+    steps = []
+    for score in [0.20, 0.90, 0.90, 0.90]:
+        update_learner_from_result(
+            "M002", fake_concept("Binary Search"),
+            fake_result(score, "mastered"), fake_decision(),
+            explanation_style="visual step-by-step",
+        )
+        steps.append(
+            learner_model.get_or_create_learner("M002")
+            .concept_progress["binary_search"].mastery_score
+        )
+    assert steps == [0.2, 0.62, 0.788, 0.8552]
+    assert steps == sorted(steps), "each strong attempt should raise mastery"
+    assert steps[-1] < 0.90, "it approaches the score rather than jumping to it"
+
+
+def test_repeated_weak_performance_falls_gradually():
+    """Test 5 — the mirror case."""
+    reset()
+    steps = []
+    for score in [0.90, 0.20, 0.20, 0.20]:
+        update_learner_from_result(
+            "M003", fake_concept("Binary Search"),
+            fake_result(score, "struggling"), fake_decision(),
+            explanation_style="visual step-by-step",
+        )
+        steps.append(
+            learner_model.get_or_create_learner("M003")
+            .concept_progress["binary_search"].mastery_score
+        )
+    assert steps == [0.9, 0.48, 0.312, 0.2448]
+    assert steps == sorted(steps, reverse=True)
+    assert steps[-1] > 0.20
+
+
+def test_mastery_stays_within_bounds():
+    """Test 6 — out-of-range scores cannot push mastery out of 0..1."""
+    reset()
+    for scores in ([1.7, 1.7, 1.7], [-0.5, -0.5, -0.5], [1.7, -0.5, 2.0]):
+        reset()
+        value = mastery_after(scores)
+        assert 0.0 <= value <= 1.0, (scores, value)
+    reset()
+    assert mastery_after([1.7, 1.7]) == 1.0
+    reset()
+    assert mastery_after([-0.5, -0.5]) == 0.0
+
+
+def test_learning_history_records_mastery_at_each_attempt():
+    """Progression is readable without replaying the formula."""
+    reset()
+    mastery_after([0.30, 0.80, 0.90])
+    history = learner_model.get_or_create_learner("M001").learning_history
+    assert [h.score for h in history] == [0.30, 0.80, 0.90]
+    assert [h.mastery_after_attempt for h in history] == [0.3, 0.6, 0.78]
+
+
+# --------------------------------------------------------------------------
+# PART B - mastery and misconceptions are independent signals
+# --------------------------------------------------------------------------
+
+def test_high_score_raises_mastery_and_resolves_a_checked_misconception():
+    """Case A — both update, from the same interaction, independently."""
+    reset()
+    answer_attempt(demonstrated=[SORTEDNESS], score=0.3)
+    answer_attempt(demonstrated=[], checked=SORTEDNESS, score=0.9,
+                   understanding="mastered")
+
+    progress = learner_model.get_or_create_learner(
+        "L001"
+    ).concept_progress["binary_search"]
+    assert progress.mastery_score == 0.66  # 0.6*0.9 + 0.4*0.3
+    assert progress.misconceptions[0].status == "resolved"
+
+
+def test_low_score_lowers_mastery_and_keeps_the_misconception_active():
+    """Case B."""
+    reset()
+    answer_attempt(demonstrated=[SORTEDNESS], score=0.9)
+    answer_attempt(demonstrated=[SORTEDNESS], checked=SORTEDNESS, score=0.3,
+                   understanding="struggling")
+
+    progress = learner_model.get_or_create_learner(
+        "L001"
+    ).concept_progress["binary_search"]
+    assert progress.mastery_score == 0.54
+    assert progress.misconceptions[0].status == "active"
+
+
+def test_high_score_alone_does_not_resolve_an_unchecked_misconception():
+    """Case C — the important one: mastery moves, misconception does not."""
+    reset()
+    answer_attempt(demonstrated=[SORTEDNESS], score=0.3)
+    answer_attempt(demonstrated=[], checked=None, score=0.8,
+                   understanding="mastered")
+
+    progress = learner_model.get_or_create_learner(
+        "L001"
+    ).concept_progress["binary_search"]
+    assert progress.mastery_score == 0.6  # 0.6*0.8 + 0.4*0.3
+    assert progress.misconceptions[0].status == "active", (
+        "a high score is not verification of a specific misconception"
+    )
+    assert progress.misconceptions[0].last_checked_attempt is None
+
+
+def test_resolving_a_misconception_does_not_itself_move_mastery():
+    """Mastery follows the score, never the misconception transition."""
+    reset()
+    answer_attempt(demonstrated=[SORTEDNESS], score=0.5)
+    answer_attempt(demonstrated=[], checked=SORTEDNESS, score=0.5,
+                   understanding="partial")
+
+    progress = learner_model.get_or_create_learner(
+        "L001"
+    ).concept_progress["binary_search"]
+    assert progress.mastery_score == 0.5, "same score twice, so no movement"
+    assert progress.misconceptions[0].status == "resolved"
+
+
+# --------------------------------------------------------------------------
+# PART B - resumption and the respond flow
+# --------------------------------------------------------------------------
+
+def test_learn_on_a_resumed_concept_reports_but_never_changes_mastery():
+    """Test 21 — context shows the real state; /learn writes nothing."""
+    reset()
+    answer_attempt(demonstrated=[SORTEDNESS], score=0.3)
+    answer_attempt(demonstrated=[], checked=None, score=0.8)
+    before = learner_model.get_or_create_learner("L001").model_copy(deep=True)
+    expected = before.concept_progress["binary_search"]
+    assert expected.attempts == 2
+    assert expected.mastery_score == 0.6
+
+    install_stubs("Binary Search")
+    orchestrator.build_learning_session("L001", "Explain binary search again")
+
+    ctx = captured["plan_concept_context"]
+    assert ctx.previous_attempts == 2
+    assert ctx.previous_mastery_score == 0.6
+    assert learner_model.get_or_create_learner("L001") == before, (
+        "/learn must not alter mastery, attempts or anything else"
+    )
+
+
+def test_respond_end_to_end_updates_mastery_by_the_formula():
+    """Test 22 — attempts 1->2 and mastery 0.40 -> 0.70 via the real flow."""
+    reset()
+    update_learner_from_result(
+        "L001", fake_concept("Binary Search"),
+        fake_result(0.40, "partial", [SORTEDNESS]), fake_decision(),
+        explanation_style="visual step-by-step",
+    )
+    install_stubs("Binary Search")
+    session = orchestrator.build_learning_session("L001", "Explain binary search")
+
+    captured["stub_result"] = fake_result(0.90, "mastered")
+    captured["stub_decision"] = fake_decision(
+        action="increase_difficulty", difficulty="intermediate"
+    )
+    probing = AssessmentQuestion(
+        question="Why must the array be sorted?",
+        type="conceptual", difficulty="beginner",
+        misconception_target=SORTEDNESS,
+    )
+    outcome = orchestrator.process_learner_answer(
+        "L001", session.concept, session.plan, session.visual_explanation,
+        probing, "Because otherwise a half cannot be ruled out.",
+    )
+
+    progress = outcome.learner.concept_progress["binary_search"]
+    assert progress.attempts == 2
+    assert progress.mastery_score == 0.70
+    assert outcome.result.score == 0.90, "the raw score is not overwritten"
+
+    assert len(outcome.learner.learning_history) == 2
+    assert outcome.learner.learning_history[-1].mastery_after_attempt == 0.70
+    assert progress.misconceptions[0].status == "resolved"
+    assert outcome.decision.action == "increase_difficulty"
+    assert outcome.next_visual_explanation is None
 
 
 if __name__ == "__main__":

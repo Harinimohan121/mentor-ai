@@ -110,9 +110,11 @@ def test_second_attempt_updates_mastery_and_appends_history():
 
     progress = learner.concept_progress["binary_search"]
     assert progress.attempts == 2
-    assert progress.mastery_score == 0.8
+    # mastery blends rather than replacing: 0.6*0.8 + 0.4*0.3
+    assert progress.mastery_score == 0.6
     assert len(learner.learning_history) == 2
     assert [h.score for h in learner.learning_history] == [0.3, 0.8]
+    assert [h.mastery_after_attempt for h in learner.learning_history] == [0.3, 0.6]
 
 
 def test_same_misconception_is_not_duplicated():
@@ -230,7 +232,10 @@ def test_out_of_range_score_is_clamped_not_crashed():
         "L004", concept_analysis("Binary Search"), result(-0.5, "struggling"),
         decision(), explanation_style="visual step-by-step",
     )
-    assert learner.concept_progress["binary_search"].mastery_score == 0.0
+    # -0.5 clamps to 0.0, then blends: 0.6*0.0 + 0.4*1.0
+    mastery = learner.concept_progress["binary_search"].mastery_score
+    assert mastery == 0.4
+    assert 0.0 <= mastery <= 1.0
 
 
 if __name__ == "__main__":

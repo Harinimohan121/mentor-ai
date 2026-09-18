@@ -33,7 +33,7 @@ def create_visual_explanation(
     prompt = (
         "Design a step-by-step array visualization for teaching this "
         "concept, following the learning plan's steps:\n\n"
-        f"Concept analysis:\n{concept.model_dump_json(indent=2)}\n\n"
+        f"Concept analysis:\n{concept.for_prompt()}\n\n"
         f"Learning plan:\n{plan.model_dump_json(indent=2)}"
     )
 

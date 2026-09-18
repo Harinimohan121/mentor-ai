@@ -68,7 +68,7 @@ def create_assessment(
     prompt = (
         "Write assessment questions for a learner who has just been taught "
         "this concept:\n\n"
-        f"Concept analysis:\n{concept.model_dump_json(indent=2)}\n\n"
+        f"Concept analysis:\n{concept.for_prompt()}\n\n"
         f"Learning plan:\n{plan.model_dump_json(indent=2)}\n\n"
         f"Visual explanation:\n{visual_explanation.model_dump_json(indent=2)}"
     )
@@ -139,7 +139,7 @@ def evaluate_answer(
     """
     prompt = (
         "Grade this learner's answer.\n\n"
-        f"Concept being tested:\n{concept.model_dump_json(indent=2)}\n\n"
+        f"Concept being tested:\n{concept.for_prompt()}\n\n"
         "Question:\n"
         f"{question.model_dump_json(indent=2, exclude={'misconception_target'})}"
         f"\n\nLearner's answer:\n{answer}"

@@ -205,6 +205,34 @@ def _record_misconception_evidence(
             )
 
 
+# Weight given to the newest assessment when updating mastery.
+#
+# 0.6 leans toward recent evidence without discarding history: a single
+# strong answer after a weak one lifts mastery substantially but not all
+# the way, and one bad answer after several good ones dents the estimate
+# rather than erasing them. A much higher value collapses back to
+# last-score-wins, which is what this replaces; a much lower one makes a
+# learner who has genuinely improved look stuck for several attempts.
+# Chosen deliberately as one visible constant, not tuned against data.
+MASTERY_ALPHA = 0.6
+
+# Stored mastery is rounded so state stays readable and comparisons are
+# exact; 0.6*0.9 + 0.4*0.4 should read as 0.7, not 0.7000000000000001.
+_MASTERY_PRECISION = 4
+
+
+def _blend_mastery(previous: float, score: float) -> float:
+    """Fold a new score into the running mastery estimate.
+
+    Exponentially weighted: recent evidence counts for more, older
+    evidence still counts. Both inputs are already clamped, so the
+    result is a weighted average of two values in 0..1 and stays in
+    range; it is clamped again anyway to keep that guarantee local.
+    """
+    blended = MASTERY_ALPHA * score + (1 - MASTERY_ALPHA) * previous
+    return round(_clamp_score(blended), _MASTERY_PRECISION)
+
+
 def _clamp_score(score: float) -> float:
     """Keep a model-produced score inside the 0.0-1.0 the models require.
 
@@ -253,6 +281,18 @@ def update_learner_from_result(
     Takes the whole ConceptAnalysis rather than an id and a name, so the
     identity used as the storage key and the name stored for display
     always come from the same object and cannot be mismatched.
+
+    One answered question yields three distinct things, kept distinct:
+
+      assessment_result.score          what this one attempt scored
+      assessment_result.understanding  how the grader read this attempt
+      progress.mastery_score           the accumulated estimate, updated
+                                       here and nowhere else
+
+    Mastery is driven by the score alone. Misconception state is updated
+    from the same interaction but is separate qualitative evidence:
+    resolving a misconception does not itself raise mastery, and holding
+    one does not by itself lower it.
     """
     learner = get_or_create_learner(learner_id)
 
@@ -267,8 +307,15 @@ def update_learner_from_result(
 
     score = _clamp_score(assessment_result.score)
 
+    # First evidence for a concept sets the estimate outright — there is
+    # no prior belief to blend with, and seeding an arbitrary starting
+    # mastery would invent evidence the learner never produced.
+    is_first_attempt = progress.attempts == 0
+
     progress.attempts += 1
-    progress.mastery_score = score
+    progress.mastery_score = (
+        score if is_first_attempt else _blend_mastery(progress.mastery_score, score)
+    )
 
     _record_misconception_evidence(
         progress,
@@ -288,6 +335,7 @@ def update_learner_from_result(
             concept_id=concept.concept_id,
             concept=concept.concept,
             score=score,
+            mastery_after_attempt=progress.mastery_score,
             understanding=assessment_result.understanding,
             adaptation_action=adaptation_decision.action,
             explanation_style=explanation_style,

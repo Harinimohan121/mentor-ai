@@ -36,6 +36,17 @@ class ConceptAnalysis(BaseModel):
         """
         return concept_id_for(self.concept)
 
+    def for_prompt(self) -> str:
+        """Serialization for a Gemini prompt: teaching content only.
+
+        concept_id is an internal learner-state key. No agent reasons
+        about it, so sending it is noise at best and an invitation to
+        echo an internal identifier back at the learner at worst.
+        Every agent that puts a concept in a prompt uses this, so the
+        boundary lives in one place rather than in five prompt strings.
+        """
+        return self.model_dump_json(indent=2, exclude={"concept_id"})
+
     difficulty: str = Field(
         description="One of: beginner, intermediate, advanced"
     )

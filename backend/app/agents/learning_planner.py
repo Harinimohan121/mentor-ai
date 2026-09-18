@@ -42,7 +42,7 @@ def create_learning_plan(
 
     prompt = (
         "Create a step-by-step learning plan for teaching this concept:\n\n"
-        f"{concept.model_dump_json(indent=2)}"
+        f"{concept.for_prompt()}"
     )
 
     if learner_context is not None and learner_context.has_prior_experience():

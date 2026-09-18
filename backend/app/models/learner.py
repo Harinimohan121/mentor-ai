@@ -71,7 +71,14 @@ class ConceptProgress(BaseModel):
     )
     concept: str = Field(description="Display name as the agent first wrote it")
     mastery_score: float = Field(
-        default=0.0, ge=0.0, le=1.0, description="0.0 = no grasp, 1.0 = solid"
+        default=0.0,
+        ge=0.0,
+        le=1.0,
+        description=(
+            "Accumulated estimate of demonstrated understanding, weighted "
+            "toward recent attempts. Not a raw assessment score, and not a "
+            "claim about what the learner actually knows."
+        ),
     )
     attempts: int = Field(
         default=0, ge=0, description="Evaluated answers on this concept"
@@ -98,7 +105,18 @@ class LearningHistory(BaseModel):
 
     concept_id: str = Field(description="Canonical identity of the concept")
     concept: str = Field(description="Display name, for reading the history")
-    score: float = Field(ge=0.0, le=1.0)
+    score: float = Field(
+        ge=0.0, le=1.0, description="What this single attempt scored"
+    )
+    mastery_after_attempt: float = Field(
+        ge=0.0,
+        le=1.0,
+        description=(
+            "The accumulated mastery estimate once this attempt was folded "
+            "in. Stored so progression is readable without replaying the "
+            "update formula over every past score."
+        ),
+    )
     understanding: Literal["struggling", "partial", "mastered"]
     adaptation_action: AdaptationAction
     explanation_style: str | None = None
