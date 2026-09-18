@@ -89,10 +89,16 @@ def create_learning_plan(
                 "\n- How the last attempt was graded: "
                 f"{concept_context.previous_understanding}"
             )
-        if concept_context.previous_misconceptions:
+        if concept_context.active_misconceptions:
             prompt += (
-                "\n- Misconceptions seen in earlier attempts: "
-                f"{'; '.join(concept_context.previous_misconceptions)}"
+                "\n- Misconceptions seen earlier and not yet disproved: "
+                f"{'; '.join(concept_context.active_misconceptions)}"
+            )
+        if concept_context.resolved_misconceptions:
+            prompt += (
+                "\n- Misconceptions a later answer showed they had cleared "
+                f"(no need to dwell on these): "
+                f"{'; '.join(concept_context.resolved_misconceptions)}"
             )
         if concept_context.previous_explanation_strategies:
             prompt += (

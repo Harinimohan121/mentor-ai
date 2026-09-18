@@ -89,21 +89,32 @@ def create_assessment(
                 "\n- How the last attempt was graded: "
                 f"{concept_context.previous_understanding}"
             )
-        if concept_context.previous_misconceptions:
+        if concept_context.active_misconceptions:
             prompt += (
-                "\n- Misconceptions observed previously: "
-                f"{'; '.join(concept_context.previous_misconceptions)}"
+                "\n- Misconceptions observed before and not yet disproved:\n"
+                + "\n".join(
+                    f"  * {text}"
+                    for text in concept_context.active_misconceptions
+                )
             )
         prompt += (
             "\n\nUse this to decide what is worth checking again. Include "
             "at least one question able to reveal whether an important "
-            "previous misconception has actually been resolved — a question "
-            "the learner answers differently depending on whether they now "
-            "understand it. Word such questions neutrally: never state or "
-            "hint at what the learner previously got wrong, and never imply "
-            "they are still wrong. Keep assessing the concept broadly too; "
-            "most questions should cover the concept as a whole rather than "
-            "past errors."
+            "misconception listed above has actually been resolved — a "
+            "question the learner answers differently depending on whether "
+            "they now understand it. Word such questions neutrally: never "
+            "state or hint at what the learner previously got wrong, and "
+            "never imply they are still wrong. Keep assessing the concept "
+            "broadly too; most questions should cover the concept as a "
+            "whole rather than past errors."
+            "\n\nFor each question written to check one of the "
+            "misconceptions listed above, set its misconception_target to "
+            "that misconception's text copied EXACTLY as written above, "
+            "character for character. Do not paraphrase, shorten or "
+            "reword it — it is matched literally, and an altered copy "
+            "matches nothing. Leave misconception_target null on every "
+            "other question. It is internal bookkeeping and is never "
+            "shown to the learner."
         )
 
     return generate_structured(
@@ -118,12 +129,20 @@ def evaluate_answer(
     question: AssessmentQuestion,
     answer: str,
 ) -> AssessmentResult:
-    """Judge one learner answer, and surface any misconception behind it."""
+    """Judge one learner answer, and surface any misconception behind it.
+
+    misconception_target is withheld from the prompt on purpose. Telling
+    the grader which misconception a question was probing for would prime
+    it to report exactly that, so a learner who had actually resolved it
+    would still be marked as holding it — and the resolution signal this
+    field exists to produce would be worthless.
+    """
     prompt = (
         "Grade this learner's answer.\n\n"
         f"Concept being tested:\n{concept.model_dump_json(indent=2)}\n\n"
-        f"Question:\n{question.model_dump_json(indent=2)}\n\n"
-        f"Learner's answer:\n{answer}"
+        "Question:\n"
+        f"{question.model_dump_json(indent=2, exclude={'misconception_target'})}"
+        f"\n\nLearner's answer:\n{answer}"
     )
     return generate_structured(
         prompt=prompt,

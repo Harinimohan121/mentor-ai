@@ -121,6 +121,7 @@ def process_learner_answer(
         assessment_result=result,
         adaptation_decision=decision,
         explanation_style=plan.explanation_style,
+        checked_misconception=question.misconception_target,
     )
 
     return AdaptationOutcome(

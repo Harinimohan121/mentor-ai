@@ -104,6 +104,17 @@ class AssessmentQuestion(BaseModel):
         )
     )
     difficulty: Literal["beginner", "intermediate", "advanced"]
+    misconception_target: str | None = Field(
+        default=None,
+        description=(
+            "INTERNAL — never display this to the learner. When this "
+            "question exists to check whether a previously observed "
+            "misconception has been resolved, this is that misconception's "
+            "text copied exactly, so the learner model can tell which "
+            "misunderstanding the answer is evidence about. Null for an "
+            "ordinary question."
+        ),
+    )
 
 
 class Assessment(BaseModel):

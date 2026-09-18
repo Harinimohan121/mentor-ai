@@ -17,6 +17,7 @@ from app.models.learner import (
     LearnerProfile,
     LearningHistory,
     Level,
+    MisconceptionRecord,
     _match_key,
 )
 from app.models.learning import AdaptationDecision, AssessmentResult
@@ -99,7 +100,16 @@ def build_concept_context(
         concept=progress.concept,
         previous_mastery_score=progress.mastery_score,
         previous_attempts=progress.attempts,
-        previous_misconceptions=list(progress.misconceptions),
+        active_misconceptions=[
+            record.misconception
+            for record in progress.misconceptions
+            if record.status == "active"
+        ],
+        resolved_misconceptions=[
+            record.misconception
+            for record in progress.misconceptions
+            if record.status == "resolved"
+        ],
         previous_explanation_strategies=list(progress.explanation_strategies_used),
         previous_understanding=entries[-1].understanding if entries else None,
         previous_adaptation_actions=actions,
@@ -154,6 +164,63 @@ def _add_unique(items: list[str], value: str | None) -> None:
         items.append(value)
 
 
+def _record_misconception_evidence(
+    progress: ConceptProgress,
+    demonstrated: list[str],
+    checked: str | None,
+    attempt: int,
+) -> None:
+    """Fold one answer's evidence into this concept's misconception records.
+
+    Two independent signals, deliberately not conflated:
+
+      demonstrated  what this answer actually revealed
+      checked       which past misconception the question set out to test
+
+    A misconception is only ever marked resolved when it was explicitly
+    checked AND the answer showed no sign of it. Absence alone proves
+    nothing — a learner not asked about something reveals nothing about
+    it, so unchecked records keep the status they had.
+    """
+    by_key = {
+        _match_key(record.misconception): record
+        for record in progress.misconceptions
+    }
+
+    demonstrated_keys: set[str] = set()
+    for text in demonstrated:
+        key = _match_key(text)
+        if not key:
+            continue
+        demonstrated_keys.add(key)
+
+        record = by_key.get(key)
+        if record is None:
+            record = MisconceptionRecord(
+                misconception=text,
+                status="active",
+                first_observed_attempt=attempt,
+            )
+            progress.misconceptions.append(record)
+            by_key[key] = record
+        else:
+            # Seen again — reopens it if a previous check had resolved it.
+            record.status = "active"
+
+    if checked:
+        record = by_key.get(_match_key(checked))
+        if record is not None:
+            # An unmatched target changes nothing: better to leave a
+            # record active than to resolve one on a name we cannot
+            # confidently tie to it.
+            record.last_checked_attempt = attempt
+            record.status = (
+                "active"
+                if _match_key(checked) in demonstrated_keys
+                else "resolved"
+            )
+
+
 def _clamp_score(score: float) -> float:
     """Keep a model-produced score inside the 0.0-1.0 the models require.
 
@@ -186,12 +253,18 @@ def update_learner_from_result(
     assessment_result: AssessmentResult,
     adaptation_decision: AdaptationDecision,
     explanation_style: str | None = None,
+    checked_misconception: str | None = None,
 ) -> LearnerProfile:
     """Record one evaluated attempt against a learner's profile.
 
     `explanation_style` is the style the learner just worked through. The
     decision's new_explanation_style is recorded too when present, since
     that explanation actually gets generated — both count as tried.
+
+    `checked_misconception` is the answered question's misconception
+    target, if it had one. It is what allows a past misconception to be
+    marked resolved: without it, evidence of absence is not evidence of
+    resolution.
     """
     learner = get_or_create_learner(learner_id)
 
@@ -209,8 +282,12 @@ def update_learner_from_result(
     progress.attempts += 1
     progress.mastery_score = score
 
-    for misconception in assessment_result.misconceptions:
-        _add_unique(progress.misconceptions, misconception)
+    _record_misconception_evidence(
+        progress,
+        demonstrated=assessment_result.misconceptions,
+        checked=checked_misconception,
+        attempt=progress.attempts,
+    )
 
     _add_unique(progress.explanation_strategies_used, explanation_style)
     _add_unique(

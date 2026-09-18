@@ -245,7 +245,9 @@ def test_requesting_the_same_concept_again_overwrites_nothing():
     ]
     assert progress.mastery_score == 0.3, "mastery must survive a re-request"
     assert progress.attempts == 1, "requesting a lesson is not an attempt"
-    assert progress.misconceptions == ["Does not understand sortedness"]
+    assert [m.misconception for m in progress.misconceptions] == [
+        "Does not understand sortedness"
+    ]
 
     ctx = captured["plan_context"]
     assert ctx.has_prior_experience() is True
@@ -310,7 +312,9 @@ def test_adaptive_respond_flow_is_unbroken():
     progress = outcome.learner.concept_progress["Binary Search"]
     assert progress.attempts == 1
     assert progress.mastery_score == 0.3
-    assert progress.misconceptions == ["Does not understand sortedness"]
+    assert [m.misconception for m in progress.misconceptions] == [
+        "Does not understand sortedness"
+    ]
     assert len(outcome.learner.learning_history) == 1
 
 
@@ -395,7 +399,8 @@ def test_resumed_concept_receives_its_own_previous_evidence():
     assert ctx.previous_mastery_score == 0.3
     assert ctx.previous_attempts == 1
     assert ctx.previous_understanding == "struggling"
-    assert ctx.previous_misconceptions == ["Does not understand sortedness"]
+    assert ctx.active_misconceptions == ["Does not understand sortedness"]
+    assert ctx.resolved_misconceptions == []
     assert "visual step-by-step" in ctx.previous_explanation_strategies
     assert ctx.previous_adaptation_actions == ["re_explain"]
 
@@ -505,28 +510,38 @@ def test_other_concepts_untouched_after_resumption():
 
 
 def test_previous_evidence_is_framed_as_historical():
-    """Test 7 — the model's own shape says 'previous', not 'current'."""
+    """Test 7 — no field may read as a plain statement of current fact.
+
+    Two acceptable framings: a `previous_` prefix for point-in-time
+    evidence, or an explicit evidence-status label (active / resolved)
+    which says what the evidence supports rather than asserting truth.
+    An unqualified name like `misconceptions` is neither, and would
+    invite every reader to treat it as the learner's present state.
+    """
     reset()
     seed_binary_search("L001")
 
     ctx = learner_model.build_concept_context("L001", "Binary Search")
     fields = set(ConceptLearningContext.model_fields)
 
+    status_labelled = {"active_misconceptions", "resolved_misconceptions"}
     evidence_fields = fields - {"concept"}
     assert evidence_fields, "context should carry evidence"
     for name in evidence_fields:
-        assert name.startswith("previous_"), (
-            f"{name} should be named as historical evidence, not current state"
+        assert name.startswith("previous_") or name in status_labelled, (
+            f"{name} should be named as historical evidence or carry an "
+            "explicit evidence status, not read as current state"
         )
 
     for name in ("mastery_score", "misconceptions", "attempts", "understanding"):
         assert name not in fields, (
-            f"{name} without a 'previous_' prefix reads as current truth"
+            f"an unqualified {name!r} field would read as current truth"
         )
 
-    assert "may since have been resolved" in (
-        ConceptLearningContext.model_fields["previous_misconceptions"].description
-    )
+    active = ConceptLearningContext.model_fields["active_misconceptions"]
+    resolved = ConceptLearningContext.model_fields["resolved_misconceptions"]
+    assert "not proof the learner holds them now" in active.description
+    assert "not current learning gaps" in resolved.description
     assert ctx.previous_mastery_score == 0.3
 
 
@@ -591,7 +606,8 @@ def test_assessment_gets_concept_context_for_a_resumed_concept():
     ctx = captured["assessment_concept_context"]
     assert ctx is not None, "a resumed concept must supply assessment context"
     assert ctx.concept == "Binary Search"
-    assert ctx.previous_misconceptions == ["Does not understand sortedness"]
+    assert ctx.active_misconceptions == ["Does not understand sortedness"]
+    assert ctx.resolved_misconceptions == []
     assert ctx.previous_understanding == "struggling"
 
     # planner and assessment are given the same evidence
@@ -692,9 +708,10 @@ def test_learn_stays_side_effect_free_for_a_resumed_concept():
     assert after == before, "/learn must not touch learner evidence"
     assert after.concept_progress["Binary Search"].attempts == 1
     assert after.concept_progress["Binary Search"].mastery_score == 0.3
-    assert after.concept_progress["Binary Search"].misconceptions == [
-        "Does not understand sortedness"
-    ]
+    assert [
+        m.misconception
+        for m in after.concept_progress["Binary Search"].misconceptions
+    ] == ["Does not understand sortedness"]
     assert len(after.learning_history) == 1
     assert after.current_level == "beginner"
 
@@ -720,6 +737,264 @@ def test_respond_still_records_evidence_after_a_resumed_lesson():
     assert progress.mastery_score == 0.8
     assert len(outcome.learner.learning_history) == 2
     assert list(outcome.learner.concept_progress) == ["Binary Search"]
+
+
+# --------------------------------------------------------------------------
+# misconception resolution tracking
+# --------------------------------------------------------------------------
+
+SORTEDNESS = "Does not understand sortedness"
+
+
+def record_for(learner_id, concept, text):
+    progress = learner_model.get_or_create_learner(
+        learner_id
+    ).concept_progress[concept]
+    for record in progress.misconceptions:
+        if record.misconception == text:
+            return record
+    return None
+
+
+def answer_attempt(learner_id="L001", concept="Binary Search",
+                   demonstrated=(), checked=None, score=0.3,
+                   understanding="struggling"):
+    """One evaluated answer, straight through the real update path."""
+    return update_learner_from_result(
+        learner_id, concept,
+        fake_result(score, understanding, demonstrated),
+        fake_decision(), explanation_style="visual step-by-step",
+        checked_misconception=checked,
+    )
+
+
+def test_a_new_misconception_is_recorded_active():
+    reset()
+    answer_attempt(demonstrated=[SORTEDNESS])
+
+    record = record_for("L001", "Binary Search", SORTEDNESS)
+    assert record is not None
+    assert record.status == "active"
+    assert record.first_observed_attempt == 1
+    assert record.last_checked_attempt is None
+
+
+def test_repeating_a_misconception_does_not_duplicate_it():
+    reset()
+    answer_attempt(demonstrated=[SORTEDNESS])
+    answer_attempt(demonstrated=["  does not UNDERSTAND   sortedness "])
+
+    progress = learner_model.get_or_create_learner(
+        "L001"
+    ).concept_progress["Binary Search"]
+    assert len(progress.misconceptions) == 1, progress.misconceptions
+    assert progress.misconceptions[0].misconception == SORTEDNESS
+    assert progress.misconceptions[0].first_observed_attempt == 1
+
+
+def test_checked_and_still_demonstrated_stays_active():
+    reset()
+    answer_attempt(demonstrated=[SORTEDNESS])
+    answer_attempt(demonstrated=[SORTEDNESS], checked=SORTEDNESS)
+
+    record = record_for("L001", "Binary Search", SORTEDNESS)
+    assert record.status == "active"
+    assert record.last_checked_attempt == 2
+
+
+def test_checked_and_no_longer_demonstrated_becomes_resolved():
+    reset()
+    answer_attempt(demonstrated=[SORTEDNESS])
+    answer_attempt(demonstrated=[], checked=SORTEDNESS, score=0.9,
+                   understanding="mastered")
+
+    record = record_for("L001", "Binary Search", SORTEDNESS)
+    assert record.status == "resolved"
+    assert record.last_checked_attempt == 2
+    assert record.first_observed_attempt == 1, "history must be preserved"
+
+
+def test_absence_without_a_check_changes_nothing():
+    """The critical rule: silence is not evidence of resolution."""
+    reset()
+    answer_attempt(demonstrated=[SORTEDNESS])
+    answer_attempt(demonstrated=[], checked=None, score=0.9,
+                   understanding="mastered")
+
+    record = record_for("L001", "Binary Search", SORTEDNESS)
+    assert record.status == "active", (
+        "a misconception nobody asked about must not be marked resolved"
+    )
+    assert record.last_checked_attempt is None
+
+
+def test_an_unmatched_target_resolves_nothing():
+    """A paraphrased target must not silently resolve a record."""
+    reset()
+    answer_attempt(demonstrated=[SORTEDNESS])
+    answer_attempt(demonstrated=[], checked="thinks sorting is optional",
+                   score=0.9, understanding="mastered")
+
+    record = record_for("L001", "Binary Search", SORTEDNESS)
+    assert record.status == "active"
+    assert record.last_checked_attempt is None
+
+
+def test_a_resolved_misconception_can_reopen():
+    reset()
+    answer_attempt(demonstrated=[SORTEDNESS])
+    answer_attempt(demonstrated=[], checked=SORTEDNESS, score=0.9,
+                   understanding="mastered")
+    assert record_for("L001", "Binary Search", SORTEDNESS).status == "resolved"
+
+    answer_attempt(demonstrated=[SORTEDNESS], score=0.2)
+
+    record = record_for("L001", "Binary Search", SORTEDNESS)
+    assert record.status == "active", "re-demonstrated evidence must reopen it"
+    assert record.first_observed_attempt == 1
+    progress = learner_model.get_or_create_learner(
+        "L001"
+    ).concept_progress["Binary Search"]
+    assert len(progress.misconceptions) == 1, "reopening must not duplicate"
+
+
+def test_context_separates_active_from_resolved():
+    reset()
+    answer_attempt(demonstrated=[SORTEDNESS, "Confuses midpoint with median"])
+    answer_attempt(demonstrated=["Confuses midpoint with median"],
+                   checked=SORTEDNESS, score=0.6, understanding="partial")
+
+    ctx = learner_model.build_concept_context("L001", "Binary Search")
+    assert ctx.active_misconceptions == ["Confuses midpoint with median"]
+    assert ctx.resolved_misconceptions == [SORTEDNESS]
+
+
+def test_misconception_state_is_isolated_per_concept():
+    reset()
+    answer_attempt(concept="Binary Search", demonstrated=[SORTEDNESS])
+    answer_attempt(concept="Heap", demonstrated=["Confuses heap with sorted array"])
+
+    # resolve the Binary Search one only
+    answer_attempt(concept="Binary Search", demonstrated=[],
+                   checked=SORTEDNESS, score=0.9, understanding="mastered")
+
+    binary = learner_model.build_concept_context("L001", "Binary Search")
+    heap = learner_model.build_concept_context("L001", "Heap")
+
+    assert binary.resolved_misconceptions == [SORTEDNESS]
+    assert binary.active_misconceptions == []
+    assert heap.active_misconceptions == ["Confuses heap with sorted array"]
+    assert heap.resolved_misconceptions == []
+
+
+def test_respond_flow_records_the_questions_misconception_target():
+    """End to end through the orchestrator: the target drives resolution."""
+    reset()
+    answer_attempt(demonstrated=[SORTEDNESS])
+    install_stubs("Binary Search")
+
+    session = orchestrator.build_learning_session("L001", "Explain binary search")
+
+    probing_question = AssessmentQuestion(
+        question="Why must the array be sorted before searching?",
+        type="conceptual",
+        difficulty="beginner",
+        misconception_target=SORTEDNESS,
+    )
+    captured["stub_result"] = fake_result(0.9, "mastered")
+    captured["stub_decision"] = fake_decision(action="increase_difficulty")
+
+    outcome = orchestrator.process_learner_answer(
+        "L001", session.concept, session.plan, session.visual_explanation,
+        probing_question, "Because otherwise you cannot discard a half.",
+    )
+
+    records = outcome.learner.concept_progress["Binary Search"].misconceptions
+    assert len(records) == 1
+    assert records[0].status == "resolved"
+    assert records[0].last_checked_attempt == 2
+
+
+def test_respond_without_a_target_leaves_state_alone():
+    reset()
+    answer_attempt(demonstrated=[SORTEDNESS])
+    install_stubs("Binary Search")
+
+    session = orchestrator.build_learning_session("L001", "Explain binary search")
+    captured["stub_result"] = fake_result(0.9, "mastered")
+    captured["stub_decision"] = fake_decision(action="increase_difficulty")
+
+    outcome = orchestrator.process_learner_answer(
+        "L001", session.concept, session.plan, session.visual_explanation,
+        session.assessment.questions[0], "a good answer",
+    )
+
+    records = outcome.learner.concept_progress["Binary Search"].misconceptions
+    assert records[0].status == "active", (
+        "an untargeted question must not resolve anything"
+    )
+
+
+def test_grading_prompt_hides_the_misconception_target():
+    """The grader must not be told what to look for."""
+    reset()
+    sent = {}
+
+    def _capture(prompt, schema, system_instruction=None):
+        sent["prompt"] = prompt
+        return fake_result(0.9, "mastered")
+
+    original = assessment_agent.generate_structured
+    assessment_agent.generate_structured = _capture
+    try:
+        assessment_agent.evaluate_answer(
+            fake_concept("Binary Search"),
+            AssessmentQuestion(
+                question="Why must the array be sorted?",
+                type="conceptual",
+                difficulty="beginner",
+                misconception_target=SORTEDNESS,
+            ),
+            "Because otherwise you cannot discard half.",
+        )
+    finally:
+        assessment_agent.generate_structured = original
+
+    assert "Why must the array be sorted?" in sent["prompt"]
+    assert SORTEDNESS not in sent["prompt"], (
+        "priming the grader would destroy the resolution signal"
+    )
+    assert "misconception_target" not in sent["prompt"]
+
+
+def test_assessment_prompt_lists_only_active_misconceptions():
+    reset()
+    answer_attempt(demonstrated=[SORTEDNESS, "Confuses midpoint with median"])
+    answer_attempt(demonstrated=["Confuses midpoint with median"],
+                   checked=SORTEDNESS, score=0.6, understanding="partial")
+    ctx = learner_model.build_concept_context("L001", "Binary Search")
+
+    sent = {}
+
+    def _capture(prompt, schema, system_instruction=None):
+        sent["prompt"] = prompt
+        return Assessment(questions=[fake_question()])
+
+    original = assessment_agent.generate_structured
+    assessment_agent.generate_structured = _capture
+    try:
+        assessment_agent.create_assessment(
+            fake_concept("Binary Search"), fake_plan(), fake_visual(),
+            concept_context=ctx,
+        )
+    finally:
+        assessment_agent.generate_structured = original
+
+    assert "Confuses midpoint with median" in sent["prompt"]
+    assert SORTEDNESS not in sent["prompt"], (
+        "a resolved misconception is not a current gap to probe"
+    )
+    assert "copied EXACTLY" in sent["prompt"]
 
 
 if __name__ == "__main__":

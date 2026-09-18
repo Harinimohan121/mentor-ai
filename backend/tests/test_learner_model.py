@@ -59,7 +59,12 @@ def test_first_struggling_attempt():
     progress = learner.concept_progress["Binary Search"]
     assert progress.attempts == 1
     assert progress.mastery_score == 0.3
-    assert progress.misconceptions == ["Does not understand sortedness"]
+    assert [m.misconception for m in progress.misconceptions] == [
+        "Does not understand sortedness"
+    ]
+    assert progress.misconceptions[0].status == "active"
+    assert progress.misconceptions[0].first_observed_attempt == 1
+    assert progress.misconceptions[0].last_checked_attempt is None
     assert progress.explanation_strategies_used == [
         "visual step-by-step",
         "counterexample-driven",
@@ -108,7 +113,9 @@ def test_same_misconception_is_not_duplicated():
     )
 
     progress = learner.concept_progress["Binary Search"]
-    assert progress.misconceptions == [same], progress.misconceptions
+    assert [m.misconception for m in progress.misconceptions] == [same], (
+        progress.misconceptions
+    )
     assert progress.attempts == 2
     # the repeated style must not be duplicated either
     assert progress.explanation_strategies_used == ["visual step-by-step"]
@@ -131,7 +138,9 @@ def test_second_concept_leaves_the_first_intact():
     binary = learner.concept_progress["Binary Search"]
     assert binary.attempts == 1
     assert binary.mastery_score == 0.3
-    assert binary.misconceptions == ["Does not understand sortedness"]
+    assert [m.misconception for m in binary.misconceptions] == [
+        "Does not understand sortedness"
+    ]
 
     linked = learner.concept_progress["Linked List"]
     assert linked.attempts == 1
@@ -155,9 +164,10 @@ def test_learners_are_isolated_from_each_other():
 
     assert l001.concept_progress["Binary Search"].mastery_score == 0.3
     assert l002.concept_progress["Binary Search"].mastery_score == 1.0
-    assert l001.concept_progress["Binary Search"].misconceptions == [
-        "Does not understand sortedness"
-    ]
+    assert [
+        m.misconception
+        for m in l001.concept_progress["Binary Search"].misconceptions
+    ] == ["Does not understand sortedness"]
     assert l002.concept_progress["Binary Search"].misconceptions == []
     assert len(l001.learning_history) == 1
     assert len(l002.learning_history) == 1

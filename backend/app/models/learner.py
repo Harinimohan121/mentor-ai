@@ -20,14 +20,44 @@ AdaptationAction = Literal[
 ]
 
 
-def _match_key(concept: str) -> str:
-    """Comparison form of a concept name — never used as a stored key.
+def _match_key(text: str) -> str:
+    """Comparison form of model-written text — never used for display.
 
-    Concept names are Concept Analysis Agent output and so vary in
-    casing and spacing between requests. Comparing on this form keeps
-    'binary search' and 'Binary Search' recognisable as one concept.
+    Concept names and misconception descriptions both come from Gemini,
+    so they vary in casing and spacing between requests. Lowercasing,
+    trimming and collapsing whitespace keeps 'binary search' and 'Binary
+    Search' recognisable as one thing. Deliberately nothing cleverer: no
+    similarity scoring, so two differently-worded descriptions of the
+    same misunderstanding stay separate records.
     """
-    return " ".join(concept.split()).casefold()
+    return " ".join(text.split()).casefold()
+
+
+class MisconceptionRecord(BaseModel):
+    """One misunderstanding, and what the evidence says about it now.
+
+    `status` is a claim about assessment evidence, not about the
+    learner's mind: 'resolved' means an answer to a question that
+    deliberately targeted this misconception showed no sign of it, and
+    'active' means it has been demonstrated and not since disproved.
+    Never inferred from silence — a misconception the learner simply was
+    not asked about keeps whatever status it had.
+    """
+
+    misconception: str = Field(
+        description="Wording as first observed; kept for display"
+    )
+    status: Literal["active", "resolved"] = "active"
+    first_observed_attempt: int = Field(
+        description="Attempt number on which this was first demonstrated"
+    )
+    last_checked_attempt: int | None = Field(
+        default=None,
+        description=(
+            "Attempt on which a question deliberately targeted this. "
+            "None means it has never been explicitly re-checked."
+        ),
+    )
 
 
 class ConceptProgress(BaseModel):
@@ -40,9 +70,13 @@ class ConceptProgress(BaseModel):
     attempts: int = Field(
         default=0, ge=0, description="Evaluated answers on this concept"
     )
-    misconceptions: list[str] = Field(
+    misconceptions: list[MisconceptionRecord] = Field(
         default_factory=list,
-        description="Deduplicated: a misconception seen twice is stored once",
+        description=(
+            "One record per distinct misunderstanding, active or resolved. "
+            "Deduplicated: a misconception seen twice updates its record "
+            "rather than adding a second."
+        ),
     )
     explanation_strategies_used: list[str] = Field(
         default_factory=list,
@@ -92,9 +126,19 @@ class ConceptLearningContext(BaseModel):
         description="Score at the last assessment — historical, not current"
     )
     previous_attempts: int
-    previous_misconceptions: list[str] = Field(
+    active_misconceptions: list[str] = Field(
         default_factory=list,
-        description="Seen in earlier attempts; may since have been resolved",
+        description=(
+            "Demonstrated and not since disproved by a targeted question. "
+            "Still worth checking — not proof the learner holds them now."
+        ),
+    )
+    resolved_misconceptions: list[str] = Field(
+        default_factory=list,
+        description=(
+            "A targeted question found no sign of these. Historical record "
+            "only; they are not current learning gaps."
+        ),
     )
     previous_explanation_strategies: list[str] = Field(
         default_factory=list,
