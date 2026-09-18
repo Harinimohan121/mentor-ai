@@ -10,7 +10,11 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from app.models.learner import LearnerContext, LearnerProfile
+from app.models.learner import (
+    ConceptLearningContext,
+    LearnerContext,
+    LearnerProfile,
+)
 
 
 class ConceptAnalysis(BaseModel):
@@ -190,6 +194,13 @@ class LearningSession(BaseModel):
             "Returned so it is visible what Mentor knew about the learner; "
             "empty lists mean it knew nothing yet."
         )
+    )
+    concept_context: ConceptLearningContext | None = Field(
+        default=None,
+        description=(
+            "Prior evidence for this specific concept, when the learner "
+            "has attempted it before. Null the first time they meet it."
+        ),
     )
 
 

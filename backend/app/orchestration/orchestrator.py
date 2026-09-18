@@ -38,6 +38,7 @@ from app.models.learning import (
     VisualExplanation,
 )
 from app.services.learner_model import (
+    build_concept_context,
     build_learner_context,
     update_learner_from_result,
 )
@@ -59,7 +60,18 @@ def build_learning_session(learner_id: str, prompt: str) -> LearningSession:
     learner_context = build_learner_context(learner_id)
 
     concept = analyze_concept(prompt)
-    plan = create_learning_plan(concept, learner_context=learner_context)
+
+    # Only now can prior progress be looked up: the concept's canonical
+    # name comes from the agent, not from the learner's raw prompt.
+    # None here means this concept is new to them, which is exactly what
+    # keeps a new concept free of any other concept's evidence.
+    concept_context = build_concept_context(learner_id, concept.concept)
+
+    plan = create_learning_plan(
+        concept,
+        learner_context=learner_context,
+        concept_context=concept_context,
+    )
     visual_explanation = create_visual_explanation(concept, plan)
     assessment = create_assessment(concept, plan, visual_explanation)
     return LearningSession(
@@ -68,6 +80,7 @@ def build_learning_session(learner_id: str, prompt: str) -> LearningSession:
         visual_explanation=visual_explanation,
         assessment=assessment,
         learner_context=learner_context,
+        concept_context=concept_context,
     )
 
 

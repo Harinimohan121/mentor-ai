@@ -62,6 +62,43 @@ class LearnerProfile(BaseModel):
     learning_history: list[LearningHistory] = Field(default_factory=list)
 
 
+class ConceptLearningContext(BaseModel):
+    """Evidence from this learner's previous attempts at ONE concept.
+
+    Only ever built for the concept about to be taught, so unlike
+    LearnerContext it may carry mastery, misconceptions and attempt
+    counts — for that concept and no other. `concept` names which one,
+    so a mismatch can be caught rather than silently teaching one
+    concept using another's evidence.
+
+    Every field is `previous_*` on purpose. This is a record of what
+    happened last time, not a claim about what the learner knows now: a
+    misconception here may well have been overcome, and mastery must be
+    re-established by the new assessment rather than assumed.
+    """
+
+    concept: str
+    previous_mastery_score: float = Field(
+        description="Score at the last assessment — historical, not current"
+    )
+    previous_attempts: int
+    previous_misconceptions: list[str] = Field(
+        default_factory=list,
+        description="Seen in earlier attempts; may since have been resolved",
+    )
+    previous_explanation_strategies: list[str] = Field(
+        default_factory=list,
+        description="Teaching styles already tried on this concept",
+    )
+    previous_understanding: Literal["struggling", "partial", "mastered"] | None = (
+        Field(default=None, description="Grade of the most recent attempt")
+    )
+    previous_adaptation_actions: list[AdaptationAction] = Field(
+        default_factory=list,
+        description="What Mentor decided to do after earlier attempts",
+    )
+
+
 class LearnerContext(BaseModel):
     """The part of a learner's experience that may inform a NEW concept.
 

@@ -16,7 +16,8 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from app.models.learner import LearnerContext
+from app.agents.learning_planner import create_learning_plan
+from app.models.learner import ConceptLearningContext, LearnerContext
 from app.models.learning import (
     AdaptationDecision,
     Assessment,
@@ -109,9 +110,10 @@ def install_stubs(concept_name="Heap"):
         captured["prompt"] = prompt
         return fake_concept(concept_name)
 
-    def _plan(concept, learner_context=None):
+    def _plan(concept, learner_context=None, concept_context=None):
         captured["plan_concept"] = concept
         captured["plan_context"] = learner_context
+        captured["plan_concept_context"] = concept_context
         return fake_plan()
 
     def _visual(concept, plan, explanation_style=None,
@@ -360,6 +362,203 @@ def test_building_context_for_an_unknown_learner_creates_an_empty_profile():
     learner = learner_model.get_or_create_learner("L999")
     assert learner.concept_progress == {}
     assert learner.learning_history == []
+
+
+# --------------------------------------------------------------------------
+# same-concept resumption
+# --------------------------------------------------------------------------
+
+def seed_heap(learner_id="L001"):
+    update_learner_from_result(
+        learner_id,
+        "Heap",
+        fake_result(0.9, "mastered", ["Confuses sift-down with sift-up"]),
+        fake_decision(action="move_to_next", style="diagram-driven"),
+        explanation_style="tree-diagram walkthrough",
+    )
+
+
+def test_resumed_concept_receives_its_own_previous_evidence():
+    """Test 1 — the planner gets this concept's prior evidence."""
+    reset()
+    seed_binary_search("L001")
+    install_stubs("Binary Search")
+
+    orchestrator.build_learning_session("L001", "Explain binary search again")
+
+    ctx = captured["plan_concept_context"]
+    assert ctx is not None, "a previously studied concept must supply context"
+    assert ctx.concept == "Binary Search"
+    assert ctx.previous_mastery_score == 0.3
+    assert ctx.previous_attempts == 1
+    assert ctx.previous_understanding == "struggling"
+    assert ctx.previous_misconceptions == ["Does not understand sortedness"]
+    assert "visual step-by-step" in ctx.previous_explanation_strategies
+    assert ctx.previous_adaptation_actions == ["re_explain"]
+
+    # general context is still supplied alongside it
+    assert captured["plan_context"].has_prior_experience() is True
+
+
+def test_resumed_concept_context_excludes_other_concepts():
+    """Test 2 — Heap evidence must not appear in a Binary Search lesson."""
+    reset()
+    seed_binary_search("L001")
+    seed_heap("L001")
+    install_stubs("Binary Search")
+
+    orchestrator.build_learning_session("L001", "Explain binary search again")
+
+    ctx = captured["plan_concept_context"]
+    dumped = ctx.model_dump_json()
+
+    assert ctx.concept == "Binary Search"
+    assert ctx.previous_mastery_score == 0.3
+    assert "0.9" not in dumped, "Heap mastery must not leak in"
+    assert "sift" not in dumped.lower(), "Heap misconception must not leak in"
+    assert "tree-diagram" not in dumped, "Heap strategy must not leak in"
+    assert ctx.previous_adaptation_actions == ["re_explain"]
+
+
+def test_new_concept_receives_no_concept_specific_context():
+    """Test 3 — the critical one: Heap gets general context only."""
+    reset()
+    seed_binary_search("L001")
+    install_stubs("Heap")
+
+    orchestrator.build_learning_session("L001", "Explain heaps")
+
+    assert captured["plan_concept_context"] is None, (
+        "a concept never attempted must supply no concept context"
+    )
+    assert captured["plan_context"].has_prior_experience() is True
+
+
+def test_resuming_a_concept_creates_no_new_evidence():
+    """Test 4 — /learn on a known concept must not fabricate an attempt."""
+    reset()
+    seed_binary_search("L001")
+    install_stubs("Binary Search")
+
+    before = learner_model.get_or_create_learner("L001").model_copy(deep=True)
+
+    orchestrator.build_learning_session("L001", "Explain binary search again")
+
+    after = learner_model.get_or_create_learner("L001")
+    assert after == before, "requesting a lesson must change nothing"
+    assert after.concept_progress["Binary Search"].attempts == 1
+    assert after.concept_progress["Binary Search"].mastery_score == 0.3
+    assert len(after.learning_history) == 1
+
+
+def test_assessing_a_resumed_concept_updates_the_same_progress():
+    """Test 5 — attempts 1->2, mastery 0.3->0.8, no duplicate entry."""
+    reset()
+    seed_binary_search("L001")
+    install_stubs("Binary Search")
+
+    session = orchestrator.build_learning_session("L001", "Explain binary search")
+
+    captured["stub_result"] = fake_result(0.8, "mastered")
+    captured["stub_decision"] = fake_decision(
+        action="increase_difficulty", difficulty="intermediate"
+    )
+    outcome = orchestrator.process_learner_answer(
+        "L001", session.concept, session.plan, session.visual_explanation,
+        session.assessment.questions[0], "a much better answer",
+    )
+
+    keys = list(outcome.learner.concept_progress)
+    assert keys == ["Binary Search"], f"expected one entry, got {keys}"
+
+    progress = outcome.learner.concept_progress["Binary Search"]
+    assert progress.attempts == 2
+    assert progress.mastery_score == 0.8
+    assert len(outcome.learner.learning_history) == 2
+
+
+def test_other_concepts_untouched_after_resumption():
+    """Test 6 — Heap stays at exactly 0.9 while Binary Search moves."""
+    reset()
+    seed_binary_search("L001")
+    seed_heap("L001")
+    install_stubs("Binary Search")
+
+    heap_before = learner_model.get_or_create_learner("L001").concept_progress[
+        "Heap"
+    ].model_copy(deep=True)
+
+    session = orchestrator.build_learning_session("L001", "Explain binary search")
+    captured["stub_result"] = fake_result(0.8, "mastered")
+    captured["stub_decision"] = fake_decision(action="increase_difficulty")
+    outcome = orchestrator.process_learner_answer(
+        "L001", session.concept, session.plan, session.visual_explanation,
+        session.assessment.questions[0], "better answer",
+    )
+
+    assert outcome.learner.concept_progress["Binary Search"].mastery_score == 0.8
+    assert outcome.learner.concept_progress["Heap"] == heap_before
+    assert outcome.learner.concept_progress["Heap"].mastery_score == 0.9
+
+
+def test_previous_evidence_is_framed_as_historical():
+    """Test 7 — the model's own shape says 'previous', not 'current'."""
+    reset()
+    seed_binary_search("L001")
+
+    ctx = learner_model.build_concept_context("L001", "Binary Search")
+    fields = set(ConceptLearningContext.model_fields)
+
+    evidence_fields = fields - {"concept"}
+    assert evidence_fields, "context should carry evidence"
+    for name in evidence_fields:
+        assert name.startswith("previous_"), (
+            f"{name} should be named as historical evidence, not current state"
+        )
+
+    for name in ("mastery_score", "misconceptions", "attempts", "understanding"):
+        assert name not in fields, (
+            f"{name} without a 'previous_' prefix reads as current truth"
+        )
+
+    assert "may since have been resolved" in (
+        ConceptLearningContext.model_fields["previous_misconceptions"].description
+    )
+    assert ctx.previous_mastery_score == 0.3
+
+
+def test_planner_refuses_another_concepts_evidence():
+    """The guard: one concept's evidence must never teach another."""
+    reset()
+    seed_binary_search("L001")
+    binary_ctx = learner_model.build_concept_context("L001", "Binary Search")
+
+    try:
+        create_learning_plan(fake_concept("Heap"), concept_context=binary_ctx)
+    except ValueError as exc:
+        assert "Binary Search" in str(exc) and "Heap" in str(exc)
+    else:
+        raise AssertionError("planner must reject a mismatched concept context")
+
+
+def test_concept_lookup_tolerates_casing_from_the_agent():
+    """Concept names are model output; casing should not fork a duplicate."""
+    reset()
+    seed_binary_search("L001")
+
+    ctx = learner_model.build_concept_context("L001", "binary  search")
+    assert ctx is not None, "a casing difference must still match"
+    assert ctx.concept == "Binary Search"
+
+    update_learner_from_result(
+        "L001", "binary search", fake_result(0.7, "partial"),
+        fake_decision(), explanation_style="visual step-by-step",
+    )
+    learner = learner_model.get_or_create_learner("L001")
+    assert list(learner.concept_progress) == ["Binary Search"], (
+        f"casing must not fork a record: {list(learner.concept_progress)}"
+    )
+    assert learner.concept_progress["Binary Search"].attempts == 2
 
 
 if __name__ == "__main__":

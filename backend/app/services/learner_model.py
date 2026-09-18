@@ -11,6 +11,7 @@ exist.
 """
 
 from app.models.learner import (
+    ConceptLearningContext,
     ConceptProgress,
     LearnerContext,
     LearnerProfile,
@@ -34,6 +35,76 @@ def get_or_create_learner(learner_id: str) -> LearnerProfile:
 def reset() -> None:
     """Forget every learner. Used by tests to isolate cases."""
     _learners.clear()
+
+
+def _normalize_concept(concept: str) -> str:
+    """Key used only for MATCHING concept names, never for storage.
+
+    Concept names come from the Concept Analysis Agent, so they are model
+    output and not guaranteed stable between requests. Matching on a
+    case- and whitespace-insensitive form means 'binary search' still
+    finds an existing 'Binary Search' instead of starting a second,
+    competing record of the same concept.
+
+    Stored keys keep their original display casing, so profiles already
+    in memory and any API response shape are unaffected. This does not
+    resolve genuinely different names for the same idea (e.g. 'Binary
+    Search Algorithm'); that needs real concept identity, deliberately
+    out of scope here.
+    """
+    return " ".join(concept.split()).casefold()
+
+
+def find_concept_key(learner: LearnerProfile, concept: str) -> str | None:
+    """Return the stored key matching `concept`, or None if never attempted."""
+    if concept in learner.concept_progress:
+        return concept
+    target = _normalize_concept(concept)
+    for key in learner.concept_progress:
+        if _normalize_concept(key) == target:
+            return key
+    return None
+
+
+def build_concept_context(
+    learner_id: str, concept: str
+) -> ConceptLearningContext | None:
+    """Gather what this learner already did on ONE concept.
+
+    Returns None when they have never attempted it, which is what keeps a
+    brand-new concept free of any prior-concept evidence: there is simply
+    nothing to pass on.
+
+    Reads a single ConceptProgress and only the history entries tagged
+    with that same concept, so no other concept's evidence can be picked
+    up along the way.
+    """
+    learner = get_or_create_learner(learner_id)
+    key = find_concept_key(learner, concept)
+    if key is None:
+        return None
+
+    progress = learner.concept_progress[key]
+    target = _normalize_concept(key)
+    entries = [
+        entry
+        for entry in learner.learning_history
+        if _normalize_concept(entry.concept) == target
+    ]
+
+    actions: list[str] = []
+    for entry in entries:
+        _add_unique(actions, entry.adaptation_action)
+
+    return ConceptLearningContext(
+        concept=progress.concept,
+        previous_mastery_score=progress.mastery_score,
+        previous_attempts=progress.attempts,
+        previous_misconceptions=list(progress.misconceptions),
+        previous_explanation_strategies=list(progress.explanation_strategies_used),
+        previous_understanding=entries[-1].understanding if entries else None,
+        previous_adaptation_actions=actions,
+    )
 
 
 def build_learner_context(learner_id: str) -> LearnerContext:
@@ -125,10 +196,14 @@ def update_learner_from_result(
     """
     learner = get_or_create_learner(learner_id)
 
-    progress = learner.concept_progress.get(concept)
-    if progress is None:
-        progress = ConceptProgress(concept=concept)
-        learner.concept_progress[concept] = progress
+    # Match an existing record even if the agent's casing differs this
+    # time, so a resumed concept updates its own progress instead of
+    # forking a near-duplicate entry. The original key is kept.
+    key = find_concept_key(learner, concept)
+    if key is None:
+        key = concept
+        learner.concept_progress[key] = ConceptProgress(concept=concept)
+    progress = learner.concept_progress[key]
 
     score = _clamp_score(assessment_result.score)
 
