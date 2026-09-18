@@ -12,6 +12,7 @@ exist.
 
 from app.models.learner import (
     ConceptProgress,
+    LearnerContext,
     LearnerProfile,
     LearningHistory,
     Level,
@@ -33,6 +34,48 @@ def get_or_create_learner(learner_id: str) -> LearnerProfile:
 def reset() -> None:
     """Forget every learner. Used by tests to isolate cases."""
     _learners.clear()
+
+
+def build_learner_context(learner_id: str) -> LearnerContext:
+    """Project a learner's profile down to what may inform a NEW concept.
+
+    Concept-specific evidence — mastery scores, misconceptions, attempt
+    counts — is dropped here rather than filtered later when a prompt is
+    written, because LearnerContext cannot represent it at all. A learner
+    who struggled with Binary Search therefore starts Heaps with no
+    inherited mastery, which is the whole point.
+
+    Creates the profile if this learner is new. Creating a profile is not
+    evidence of learning: the returned context simply has no history, and
+    concept_progress stays empty until an answer is actually graded.
+    """
+    learner = get_or_create_learner(learner_id)
+
+    styles_used: list[str] = []
+    led_to_mastery: list[str] = []
+    led_to_struggling: list[str] = []
+
+    # Styles recorded against concepts, including ones proposed by an
+    # adaptation decision and then actually generated.
+    for progress in learner.concept_progress.values():
+        for style in progress.explanation_strategies_used:
+            _add_unique(styles_used, style)
+
+    # History additionally says how each style actually went.
+    for entry in learner.learning_history:
+        _add_unique(styles_used, entry.explanation_style)
+        if entry.understanding == "mastered":
+            _add_unique(led_to_mastery, entry.explanation_style)
+        elif entry.understanding == "struggling":
+            _add_unique(led_to_struggling, entry.explanation_style)
+
+    return LearnerContext(
+        current_level=learner.current_level,
+        concepts_studied=sorted(learner.concept_progress),
+        explanation_styles_used=styles_used,
+        styles_that_led_to_mastery=led_to_mastery,
+        styles_that_led_to_struggling=led_to_struggling,
+    )
 
 
 def _add_unique(items: list[str], value: str | None) -> None:

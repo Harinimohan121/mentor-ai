@@ -3,7 +3,8 @@
 Two phases, because adapting requires something to adapt to:
 
   build_learning_session()    Concept -> Plan -> Visual -> Assessment
-                              (the learner has not answered anything yet)
+                              (the learner has not answered anything yet;
+                              their general context personalizes the plan)
 
   process_learner_answer()    Evaluate -> Adapt -> (re-explain if asked)
                               -> record against the learner model
@@ -36,13 +37,29 @@ from app.models.learning import (
     LearningSession,
     VisualExplanation,
 )
-from app.services.learner_model import update_learner_from_result
+from app.services.learner_model import (
+    build_learner_context,
+    update_learner_from_result,
+)
 
 
-def build_learning_session(prompt: str) -> LearningSession:
-    """Teach a concept: analyze it, plan it, visualize it, then ask about it."""
+def build_learning_session(learner_id: str, prompt: str) -> LearningSession:
+    """Teach a concept: analyze it, plan it, visualize it, then ask about it.
+
+    The learner's accumulated general experience informs the plan. Only
+    general experience: LearnerContext cannot carry another concept's
+    mastery, so asking about Heaps after struggling at Binary Search does
+    not start Heaps at a handicap.
+
+    Still records nothing against the learner. A profile is created if this
+    learner is new, but requesting a lesson is not evidence of learning —
+    concept_progress stays empty until an answer is graded in
+    process_learner_answer().
+    """
+    learner_context = build_learner_context(learner_id)
+
     concept = analyze_concept(prompt)
-    plan = create_learning_plan(concept)
+    plan = create_learning_plan(concept, learner_context=learner_context)
     visual_explanation = create_visual_explanation(concept, plan)
     assessment = create_assessment(concept, plan, visual_explanation)
     return LearningSession(
@@ -50,6 +67,7 @@ def build_learning_session(prompt: str) -> LearningSession:
         plan=plan,
         visual_explanation=visual_explanation,
         assessment=assessment,
+        learner_context=learner_context,
     )
 
 

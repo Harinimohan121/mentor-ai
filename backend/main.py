@@ -71,6 +71,13 @@ def concept_analysis(request: ConceptRequest):
 
 
 class LearnRequest(BaseModel):
+    learner_id: str = Field(
+        description=(
+            "Temporary identifier, e.g. 'L001'. Required so the lesson can "
+            "draw on what this learner has studied before; an unknown id "
+            "starts a new profile. No authentication yet."
+        )
+    )
     prompt: str
 
 
@@ -82,7 +89,7 @@ def learn(request: LearnRequest):
     the orchestrator.
     """
     try:
-        return build_learning_session(request.prompt)
+        return build_learning_session(request.learner_id, request.prompt)
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 

@@ -10,7 +10,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from app.models.learner import LearnerProfile
+from app.models.learner import LearnerContext, LearnerProfile
 
 
 class ConceptAnalysis(BaseModel):
@@ -184,6 +184,13 @@ class LearningSession(BaseModel):
     plan: LearningPlan
     visual_explanation: VisualExplanation
     assessment: Assessment
+    learner_context: LearnerContext = Field(
+        description=(
+            "The general experience used to personalize this lesson. "
+            "Returned so it is visible what Mentor knew about the learner; "
+            "empty lists mean it knew nothing yet."
+        )
+    )
 
 
 class AdaptationOutcome(BaseModel):

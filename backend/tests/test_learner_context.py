@@ -1,0 +1,380 @@
+"""Tests for cross-concept learner personalization.
+
+The rule under test: general learning experience may inform a new
+concept, but concept-specific mastery must never transfer to an
+unrelated one.
+
+No Gemini calls. The agents are replaced with stubs that record what they
+were handed, so these verify orchestration and context building rather
+than model output.
+
+Run:  .venv/Scripts/python.exe tests/test_learner_context.py
+"""
+
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from app.models.learner import LearnerContext
+from app.models.learning import (
+    AdaptationDecision,
+    Assessment,
+    AssessmentQuestion,
+    AssessmentResult,
+    ConceptAnalysis,
+    LearningPlan,
+    VisualElement,
+    VisualExplanation,
+    VisualStep,
+)
+from app.orchestration import orchestrator
+from app.services import learner_model
+from app.services.learner_model import (
+    build_learner_context,
+    reset,
+    update_learner_from_result,
+)
+
+# --------------------------------------------------------------------------
+# stubs: stand in for the five agents so nothing reaches Gemini
+# --------------------------------------------------------------------------
+
+captured: dict = {}
+
+
+def fake_concept(name="Heap", difficulty="beginner"):
+    return ConceptAnalysis(
+        concept=name,
+        difficulty=difficulty,
+        prerequisites=["Arrays"],
+        subtopics=["Heap property"],
+        learning_objective=f"Understand {name}.",
+    )
+
+
+def fake_plan(style="diagram-driven"):
+    return LearningPlan(
+        steps=["step one", "step two"],
+        explanation_style=style,
+        estimated_steps=2,
+    )
+
+
+def fake_visual():
+    return VisualExplanation(
+        visual_type="array",
+        title="Stub visual",
+        description="Stub.",
+        steps=[
+            VisualStep(
+                step=1,
+                elements=[VisualElement(value="1", state="default")],
+                explanation="Stub step.",
+            )
+        ],
+    )
+
+
+def fake_question():
+    return AssessmentQuestion(
+        question="Why?", type="conceptual", difficulty="beginner"
+    )
+
+
+def fake_result(score=0.3, understanding="struggling", misconceptions=()):
+    return AssessmentResult(
+        score=score,
+        understanding=understanding,
+        misconceptions=list(misconceptions),
+        feedback="stub feedback",
+    )
+
+
+def fake_decision(action="re_explain", style=None, difficulty="beginner"):
+    return AdaptationDecision(
+        action=action,
+        reason="stub reason",
+        target_misconception=None,
+        new_explanation_style=style,
+        difficulty=difficulty,
+    )
+
+
+def install_stubs(concept_name="Heap"):
+    """Swap every agent the orchestrator calls for a recording stub."""
+    captured.clear()
+
+    def _analyze(prompt):
+        captured["prompt"] = prompt
+        return fake_concept(concept_name)
+
+    def _plan(concept, learner_context=None):
+        captured["plan_concept"] = concept
+        captured["plan_context"] = learner_context
+        return fake_plan()
+
+    def _visual(concept, plan, explanation_style=None,
+                target_misconception=None, difficulty=None):
+        captured["visual_style"] = explanation_style
+        return fake_visual()
+
+    def _assessment(concept, plan, visual):
+        return Assessment(questions=[fake_question()])
+
+    def _evaluate(concept, question, answer):
+        return captured.get("stub_result", fake_result())
+
+    def _adapt(concept, plan, visual, result):
+        return captured.get("stub_decision", fake_decision())
+
+    orchestrator.analyze_concept = _analyze
+    orchestrator.create_learning_plan = _plan
+    orchestrator.create_visual_explanation = _visual
+    orchestrator.create_assessment = _assessment
+    orchestrator.evaluate_answer = _evaluate
+    orchestrator.decide_adaptation = _adapt
+
+
+def seed_binary_search(learner_id="L001"):
+    """Give a learner real Binary Search history via the normal update path."""
+    update_learner_from_result(
+        learner_id,
+        "Binary Search",
+        fake_result(0.3, "struggling", ["Does not understand sortedness"]),
+        fake_decision(action="re_explain", style="counterexample-driven"),
+        explanation_style="visual step-by-step",
+    )
+
+
+# --------------------------------------------------------------------------
+# structural guarantee
+# --------------------------------------------------------------------------
+
+def test_learner_context_cannot_carry_concept_specific_evidence():
+    """The separation is enforced by the type, not by prompt discipline."""
+    fields = set(LearnerContext.model_fields)
+    for leaky in ("mastery_score", "misconceptions", "attempts",
+                  "concept_progress"):
+        assert leaky not in fields, f"LearnerContext must not expose {leaky}"
+
+
+# --------------------------------------------------------------------------
+# Test 1 - new learner
+# --------------------------------------------------------------------------
+
+def test_new_learner_gets_a_lesson_but_no_fake_mastery():
+    reset()
+    install_stubs("Heap")
+
+    session = orchestrator.build_learning_session("L001", "Explain heaps")
+
+    learner = learner_model.get_or_create_learner("L001")
+    assert learner.learner_id == "L001"
+    assert learner.concept_progress == {}, "requesting a lesson is not evidence"
+    assert learner.learning_history == []
+    assert learner.current_level == "beginner"
+
+    assert session.concept.concept == "Heap"
+    assert session.assessment.questions
+
+    ctx = captured["plan_context"]
+    assert ctx is not None, "planner should always receive a context object"
+    assert ctx.has_prior_experience() is False
+    assert ctx.concepts_studied == []
+
+
+# --------------------------------------------------------------------------
+# Test 2 - existing learner, NEW concept
+# --------------------------------------------------------------------------
+
+def test_existing_learner_new_concept_keeps_progress_separate():
+    reset()
+    seed_binary_search("L001")
+    install_stubs("Heap")
+
+    before = learner_model.get_or_create_learner("L001").concept_progress[
+        "Binary Search"
+    ].model_copy(deep=True)
+
+    orchestrator.build_learning_session("L001", "Explain heaps")
+
+    learner = learner_model.get_or_create_learner("L001")
+
+    # Binary Search untouched
+    after = learner.concept_progress["Binary Search"]
+    assert after == before, "Binary Search progress must not change"
+    assert after.mastery_score == 0.3
+    assert after.attempts == 1
+
+    # Heap gained no progress merely by being requested
+    assert "Heap" not in learner.concept_progress
+    assert len(learner.learning_history) == 1
+
+    # general context WAS available to planning
+    ctx = captured["plan_context"]
+    assert ctx.has_prior_experience() is True
+    assert ctx.concepts_studied == ["Binary Search"]
+    assert "visual step-by-step" in ctx.explanation_styles_used
+    assert "visual step-by-step" in ctx.styles_that_led_to_struggling
+
+    # and it carried no concept-specific evidence
+    dumped = ctx.model_dump_json()
+    assert "0.3" not in dumped
+    assert "sortedness" not in dumped, "misconceptions must not leak to Heap"
+
+
+# --------------------------------------------------------------------------
+# Test 3 - existing learner, SAME concept
+# --------------------------------------------------------------------------
+
+def test_requesting_the_same_concept_again_overwrites_nothing():
+    reset()
+    seed_binary_search("L001")
+    install_stubs("Binary Search")
+
+    orchestrator.build_learning_session("L001", "Explain binary search")
+
+    progress = learner_model.get_or_create_learner("L001").concept_progress[
+        "Binary Search"
+    ]
+    assert progress.mastery_score == 0.3, "mastery must survive a re-request"
+    assert progress.attempts == 1, "requesting a lesson is not an attempt"
+    assert progress.misconceptions == ["Does not understand sortedness"]
+
+    ctx = captured["plan_context"]
+    assert ctx.has_prior_experience() is True
+    assert ctx.concepts_studied == ["Binary Search"]
+
+
+# --------------------------------------------------------------------------
+# Test 4 - learner isolation
+# --------------------------------------------------------------------------
+
+def test_one_learners_context_never_reaches_another():
+    reset()
+    seed_binary_search("L001")
+    install_stubs("Heap")
+
+    orchestrator.build_learning_session("L002", "Explain heaps")
+
+    ctx = captured["plan_context"]
+    assert ctx.has_prior_experience() is False
+    assert ctx.concepts_studied == []
+    assert ctx.explanation_styles_used == []
+    assert ctx.styles_that_led_to_struggling == []
+    assert ctx.current_level == "beginner"
+
+    # L001 still intact and still separate
+    l001 = learner_model.get_or_create_learner("L001")
+    assert l001.concept_progress["Binary Search"].mastery_score == 0.3
+    assert learner_model.get_or_create_learner("L002").concept_progress == {}
+
+
+# --------------------------------------------------------------------------
+# Test 5 - the existing adaptive flow still works
+# --------------------------------------------------------------------------
+
+def test_adaptive_respond_flow_is_unbroken():
+    reset()
+    install_stubs("Binary Search")
+
+    session = orchestrator.build_learning_session("L001", "Explain binary search")
+
+    captured["stub_result"] = fake_result(
+        0.3, "struggling", ["Does not understand sortedness"]
+    )
+    captured["stub_decision"] = fake_decision(
+        action="re_explain", style="counterexample-driven"
+    )
+
+    outcome = orchestrator.process_learner_answer(
+        "L001",
+        session.concept,
+        session.plan,
+        session.visual_explanation,
+        session.assessment.questions[0],
+        "a weak answer",
+    )
+
+    assert outcome.result.score == 0.3
+    assert outcome.decision.action == "re_explain"
+    assert outcome.next_visual_explanation is not None, "re_explain must re-teach"
+    assert captured["visual_style"] == "counterexample-driven"
+
+    progress = outcome.learner.concept_progress["Binary Search"]
+    assert progress.attempts == 1
+    assert progress.mastery_score == 0.3
+    assert progress.misconceptions == ["Does not understand sortedness"]
+    assert len(outcome.learner.learning_history) == 1
+
+
+def test_mastered_branch_still_skips_re_explanation():
+    reset()
+    install_stubs("Binary Search")
+    session = orchestrator.build_learning_session("L001", "Explain binary search")
+
+    captured["stub_result"] = fake_result(1.0, "mastered")
+    captured["stub_decision"] = fake_decision(
+        action="increase_difficulty", difficulty="intermediate"
+    )
+
+    outcome = orchestrator.process_learner_answer(
+        "L001", session.concept, session.plan, session.visual_explanation,
+        session.assessment.questions[0], "a strong answer",
+    )
+
+    assert outcome.decision.action == "increase_difficulty"
+    assert outcome.next_visual_explanation is None
+    assert outcome.learner.current_level == "intermediate"
+
+
+# --------------------------------------------------------------------------
+# context building details
+# --------------------------------------------------------------------------
+
+def test_context_separates_styles_that_worked_from_styles_that_did_not():
+    reset()
+    update_learner_from_result(
+        "L001", "Binary Search", fake_result(0.2, "struggling"),
+        fake_decision(), explanation_style="dense prose",
+    )
+    update_learner_from_result(
+        "L001", "Heap", fake_result(1.0, "mastered"),
+        fake_decision(action="move_to_next"), explanation_style="diagram-driven",
+    )
+
+    ctx = build_learner_context("L001")
+    assert ctx.styles_that_led_to_struggling == ["dense prose"]
+    assert ctx.styles_that_led_to_mastery == ["diagram-driven"]
+    assert ctx.concepts_studied == ["Binary Search", "Heap"]
+
+
+def test_building_context_for_an_unknown_learner_creates_an_empty_profile():
+    reset()
+    ctx = build_learner_context("L999")
+
+    assert ctx.current_level == "beginner"
+    assert ctx.has_prior_experience() is False
+
+    learner = learner_model.get_or_create_learner("L999")
+    assert learner.concept_progress == {}
+    assert learner.learning_history == []
+
+
+if __name__ == "__main__":
+    tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
+    failures = 0
+    for test in tests:
+        try:
+            test()
+        except AssertionError as exc:
+            failures += 1
+            print(f"[FAIL] {test.__name__}\n       {exc}")
+        except Exception as exc:  # noqa: BLE001
+            failures += 1
+            print(f"[ERROR] {test.__name__}\n        {type(exc).__name__}: {exc}")
+        else:
+            print(f"[PASS] {test.__name__}")
+    print(f"\n{len(tests) - failures}/{len(tests)} passed")
+    sys.exit(1 if failures else 0)
