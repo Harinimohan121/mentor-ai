@@ -10,6 +10,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from app.models.identity import normalize_text
+
 Level = Literal["beginner", "intermediate", "advanced"]
 
 # Mirrors AdaptationDecision.action. Duplicated rather than imported so
@@ -21,16 +23,17 @@ AdaptationAction = Literal[
 
 
 def _match_key(text: str) -> str:
-    """Comparison form of model-written text — never used for display.
+    """Comparison form for misconception text — never used for display.
 
-    Concept names and misconception descriptions both come from Gemini,
-    so they vary in casing and spacing between requests. Lowercasing,
-    trimming and collapsing whitespace keeps 'binary search' and 'Binary
-    Search' recognisable as one thing. Deliberately nothing cleverer: no
-    similarity scoring, so two differently-worded descriptions of the
-    same misunderstanding stay separate records.
+    Misconception descriptions are Gemini output, so the same one comes
+    back with different casing or spacing. Deliberately nothing
+    cleverer than formatting: no similarity scoring, so two
+    differently-worded descriptions of the same misunderstanding stay
+    separate records.
+
+    Concepts no longer use this — they have a canonical concept_id.
     """
-    return " ".join(text.split()).casefold()
+    return normalize_text(text)
 
 
 class MisconceptionRecord(BaseModel):
@@ -63,7 +66,10 @@ class MisconceptionRecord(BaseModel):
 class ConceptProgress(BaseModel):
     """How one learner is doing on one concept."""
 
-    concept: str
+    concept_id: str = Field(
+        description="Canonical identity; the key this record is stored under"
+    )
+    concept: str = Field(description="Display name as the agent first wrote it")
     mastery_score: float = Field(
         default=0.0, ge=0.0, le=1.0, description="0.0 = no grasp, 1.0 = solid"
     )
@@ -90,7 +96,8 @@ class ConceptProgress(BaseModel):
 class LearningHistory(BaseModel):
     """One evaluated attempt, recorded in the order it happened."""
 
-    concept: str
+    concept_id: str = Field(description="Canonical identity of the concept")
+    concept: str = Field(description="Display name, for reading the history")
     score: float = Field(ge=0.0, le=1.0)
     understanding: Literal["struggling", "partial", "mastered"]
     adaptation_action: AdaptationAction
@@ -121,7 +128,10 @@ class ConceptLearningContext(BaseModel):
     re-established by the new assessment rather than assumed.
     """
 
-    concept: str
+    concept_id: str = Field(
+        description="Canonical identity this evidence belongs to"
+    )
+    concept: str = Field(description="Display name, for use in prompts")
     previous_mastery_score: float = Field(
         description="Score at the last assessment — historical, not current"
     )
@@ -152,20 +162,21 @@ class ConceptLearningContext(BaseModel):
         description="What Mentor decided to do after earlier attempts",
     )
 
-    def ensure_is_about(self, concept_name: str) -> None:
-        """Raise unless this evidence belongs to `concept_name`.
+    def ensure_is_about(self, concept_id: str) -> None:
+        """Raise unless this evidence belongs to `concept_id`.
 
-        Agents that accept concept context call this before using it, so
-        wiring one concept's history into another concept's lesson fails
-        loudly instead of quietly teaching or testing the wrong thing.
+        Compares canonical identities, not display names. Agents that
+        accept concept context call this before using it, so wiring one
+        concept's history into another concept's lesson fails loudly
+        instead of quietly teaching or testing the wrong thing.
         Unreachable in the normal flow — it exists so a later change
         cannot silently break the separation.
         """
-        if _match_key(self.concept) != _match_key(concept_name):
+        if self.concept_id != concept_id:
             raise ValueError(
-                f"concept context is for {self.concept!r} but is being used "
-                f"for {concept_name!r} — one concept's evidence must never "
-                "be used for another"
+                f"concept context is for {self.concept_id!r} but is being "
+                f"used for {concept_id!r} — one concept's evidence must "
+                "never be used for another"
             )
 
 

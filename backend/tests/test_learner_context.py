@@ -18,6 +18,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from app.agents import assessment as assessment_agent
 from app.agents.learning_planner import create_learning_plan
+from app.models.identity import concept_id_for
 from app.models.learner import ConceptLearningContext, LearnerContext
 from app.models.learning import (
     AdaptationDecision,
@@ -145,7 +146,7 @@ def seed_binary_search(learner_id="L001"):
     """Give a learner real Binary Search history via the normal update path."""
     update_learner_from_result(
         learner_id,
-        "Binary Search",
+        fake_concept("Binary Search"),
         fake_result(0.3, "struggling", ["Does not understand sortedness"]),
         fake_decision(action="re_explain", style="counterexample-driven"),
         explanation_style="visual step-by-step",
@@ -199,7 +200,7 @@ def test_existing_learner_new_concept_keeps_progress_separate():
     install_stubs("Heap")
 
     before = learner_model.get_or_create_learner("L001").concept_progress[
-        "Binary Search"
+        "binary_search"
     ].model_copy(deep=True)
 
     orchestrator.build_learning_session("L001", "Explain heaps")
@@ -207,13 +208,13 @@ def test_existing_learner_new_concept_keeps_progress_separate():
     learner = learner_model.get_or_create_learner("L001")
 
     # Binary Search untouched
-    after = learner.concept_progress["Binary Search"]
+    after = learner.concept_progress["binary_search"]
     assert after == before, "Binary Search progress must not change"
     assert after.mastery_score == 0.3
     assert after.attempts == 1
 
     # Heap gained no progress merely by being requested
-    assert "Heap" not in learner.concept_progress
+    assert "heap" not in learner.concept_progress
     assert len(learner.learning_history) == 1
 
     # general context WAS available to planning
@@ -241,7 +242,7 @@ def test_requesting_the_same_concept_again_overwrites_nothing():
     orchestrator.build_learning_session("L001", "Explain binary search")
 
     progress = learner_model.get_or_create_learner("L001").concept_progress[
-        "Binary Search"
+        "binary_search"
     ]
     assert progress.mastery_score == 0.3, "mastery must survive a re-request"
     assert progress.attempts == 1, "requesting a lesson is not an attempt"
@@ -274,7 +275,7 @@ def test_one_learners_context_never_reaches_another():
 
     # L001 still intact and still separate
     l001 = learner_model.get_or_create_learner("L001")
-    assert l001.concept_progress["Binary Search"].mastery_score == 0.3
+    assert l001.concept_progress["binary_search"].mastery_score == 0.3
     assert learner_model.get_or_create_learner("L002").concept_progress == {}
 
 
@@ -309,7 +310,7 @@ def test_adaptive_respond_flow_is_unbroken():
     assert outcome.next_visual_explanation is not None, "re_explain must re-teach"
     assert captured["visual_style"] == "counterexample-driven"
 
-    progress = outcome.learner.concept_progress["Binary Search"]
+    progress = outcome.learner.concept_progress["binary_search"]
     assert progress.attempts == 1
     assert progress.mastery_score == 0.3
     assert [m.misconception for m in progress.misconceptions] == [
@@ -345,11 +346,11 @@ def test_mastered_branch_still_skips_re_explanation():
 def test_context_separates_styles_that_worked_from_styles_that_did_not():
     reset()
     update_learner_from_result(
-        "L001", "Binary Search", fake_result(0.2, "struggling"),
+        "L001", fake_concept("Binary Search"), fake_result(0.2, "struggling"),
         fake_decision(), explanation_style="dense prose",
     )
     update_learner_from_result(
-        "L001", "Heap", fake_result(1.0, "mastered"),
+        "L001", fake_concept("Heap"), fake_result(1.0, "mastered"),
         fake_decision(action="move_to_next"), explanation_style="diagram-driven",
     )
 
@@ -378,7 +379,7 @@ def test_building_context_for_an_unknown_learner_creates_an_empty_profile():
 def seed_heap(learner_id="L001"):
     update_learner_from_result(
         learner_id,
-        "Heap",
+        fake_concept("Heap"),
         fake_result(0.9, "mastered", ["Confuses sift-down with sift-up"]),
         fake_decision(action="move_to_next", style="diagram-driven"),
         explanation_style="tree-diagram walkthrough",
@@ -454,8 +455,8 @@ def test_resuming_a_concept_creates_no_new_evidence():
 
     after = learner_model.get_or_create_learner("L001")
     assert after == before, "requesting a lesson must change nothing"
-    assert after.concept_progress["Binary Search"].attempts == 1
-    assert after.concept_progress["Binary Search"].mastery_score == 0.3
+    assert after.concept_progress["binary_search"].attempts == 1
+    assert after.concept_progress["binary_search"].mastery_score == 0.3
     assert len(after.learning_history) == 1
 
 
@@ -477,9 +478,9 @@ def test_assessing_a_resumed_concept_updates_the_same_progress():
     )
 
     keys = list(outcome.learner.concept_progress)
-    assert keys == ["Binary Search"], f"expected one entry, got {keys}"
+    assert keys == ["binary_search"], f"expected one entry, got {keys}"
 
-    progress = outcome.learner.concept_progress["Binary Search"]
+    progress = outcome.learner.concept_progress["binary_search"]
     assert progress.attempts == 2
     assert progress.mastery_score == 0.8
     assert len(outcome.learner.learning_history) == 2
@@ -493,7 +494,7 @@ def test_other_concepts_untouched_after_resumption():
     install_stubs("Binary Search")
 
     heap_before = learner_model.get_or_create_learner("L001").concept_progress[
-        "Heap"
+        "heap"
     ].model_copy(deep=True)
 
     session = orchestrator.build_learning_session("L001", "Explain binary search")
@@ -504,9 +505,9 @@ def test_other_concepts_untouched_after_resumption():
         session.assessment.questions[0], "better answer",
     )
 
-    assert outcome.learner.concept_progress["Binary Search"].mastery_score == 0.8
-    assert outcome.learner.concept_progress["Heap"] == heap_before
-    assert outcome.learner.concept_progress["Heap"].mastery_score == 0.9
+    assert outcome.learner.concept_progress["binary_search"].mastery_score == 0.8
+    assert outcome.learner.concept_progress["heap"] == heap_before
+    assert outcome.learner.concept_progress["heap"].mastery_score == 0.9
 
 
 def test_previous_evidence_is_framed_as_historical():
@@ -521,11 +522,11 @@ def test_previous_evidence_is_framed_as_historical():
     reset()
     seed_binary_search("L001")
 
-    ctx = learner_model.build_concept_context("L001", "Binary Search")
+    ctx = learner_model.build_concept_context("L001", "binary_search")
     fields = set(ConceptLearningContext.model_fields)
 
     status_labelled = {"active_misconceptions", "resolved_misconceptions"}
-    evidence_fields = fields - {"concept"}
+    evidence_fields = fields - {"concept", "concept_id"}
     assert evidence_fields, "context should carry evidence"
     for name in evidence_fields:
         assert name.startswith("previous_") or name in status_labelled, (
@@ -549,34 +550,169 @@ def test_planner_refuses_another_concepts_evidence():
     """The guard: one concept's evidence must never teach another."""
     reset()
     seed_binary_search("L001")
-    binary_ctx = learner_model.build_concept_context("L001", "Binary Search")
+    binary_ctx = learner_model.build_concept_context("L001", "binary_search")
 
     try:
         create_learning_plan(fake_concept("Heap"), concept_context=binary_ctx)
     except ValueError as exc:
-        assert "Binary Search" in str(exc) and "Heap" in str(exc)
+        assert "binary_search" in str(exc) and "heap" in str(exc)
     else:
         raise AssertionError("planner must reject a mismatched concept context")
 
 
-def test_concept_lookup_tolerates_casing_from_the_agent():
-    """Concept names are model output; casing should not fork a duplicate."""
+# --------------------------------------------------------------------------
+# canonical concept identity
+# --------------------------------------------------------------------------
+
+def test_concept_id_is_derived_deterministically():
+    """Test 1 — 'Binary Search' -> 'binary_search'."""
+    assert concept_id_for("Binary Search") == "binary_search"
+    assert fake_concept("Binary Search").concept_id == "binary_search"
+    assert fake_concept("Heap").concept_id == "heap"
+
+
+def test_formatting_variations_share_one_id():
+    """Test 2 — casing and spacing must not change identity."""
+    variants = ["Binary Search", " binary search ", "Binary   Search",
+                "BINARY SEARCH", "\tBinary\nSearch  "]
+    ids = {concept_id_for(v) for v in variants}
+    assert ids == {"binary_search"}, ids
+    assert {fake_concept(v).concept_id for v in variants} == {"binary_search"}
+
+
+def test_different_concepts_keep_different_ids():
+    """Test 3 — normalization must not collapse genuinely distinct names."""
+    ids = [
+        concept_id_for("Binary Search"),
+        concept_id_for("Binary Tree"),
+        concept_id_for("Binary Search Tree"),
+        concept_id_for("Heap"),
+    ]
+    assert len(set(ids)) == len(ids), ids
+    assert ids == ["binary_search", "binary_tree", "binary_search_tree", "heap"]
+
+
+def test_concept_id_cannot_be_forged_by_a_client():
+    """The id is computed, so a sent value cannot contradict the name."""
+    forged = ConceptAnalysis.model_validate({
+        "concept": "Binary Search",
+        "concept_id": "heap",
+        "difficulty": "beginner",
+        "prerequisites": [],
+        "subtopics": [],
+        "learning_objective": "x",
+    })
+    assert forged.concept_id == "binary_search"
+
+
+def test_concept_id_is_not_requested_from_gemini():
+    """Gemini must never be asked to invent the identity."""
+    schema = ConceptAnalysis.model_json_schema(mode="validation")
+    assert "concept_id" not in schema["properties"]
+    assert "concept" in schema["properties"]
+
+
+def test_resuming_by_display_name_finds_the_existing_history():
+    """Test 4 — history stored under the id is found again."""
+    reset()
+    seed_binary_search("L001")
+    install_stubs("Binary Search")
+
+    orchestrator.build_learning_session("L001", "Explain binary search")
+
+    ctx = captured["plan_concept_context"]
+    assert ctx is not None
+    assert ctx.concept_id == "binary_search"
+    assert ctx.concept == "Binary Search"
+    assert ctx.previous_attempts == 1
+    assert ctx.previous_mastery_score == 0.3
+    assert ctx.active_misconceptions == ["Does not understand sortedness"]
+
+
+def test_equivalent_formatting_does_not_fork_history():
+    """Test 5 — a differently-spelled name updates the same record."""
     reset()
     seed_binary_search("L001")
 
-    ctx = learner_model.build_concept_context("L001", "binary  search")
-    assert ctx is not None, "a casing difference must still match"
-    assert ctx.concept == "Binary Search"
-
+    # the agent returns the name spelled differently this time
     update_learner_from_result(
-        "L001", "binary search", fake_result(0.7, "partial"),
-        fake_decision(), explanation_style="visual step-by-step",
+        "L001", fake_concept("  binary   SEARCH  "),
+        fake_result(0.7, "partial"), fake_decision(),
+        explanation_style="visual step-by-step",
     )
+
     learner = learner_model.get_or_create_learner("L001")
-    assert list(learner.concept_progress) == ["Binary Search"], (
-        f"casing must not fork a record: {list(learner.concept_progress)}"
+    assert list(learner.concept_progress) == ["binary_search"], (
+        f"identity must not fork: {list(learner.concept_progress)}"
     )
-    assert learner.concept_progress["Binary Search"].attempts == 2
+    progress = learner.concept_progress["binary_search"]
+    assert progress.attempts == 2
+    assert progress.mastery_score == 0.7
+    assert progress.concept == "Binary Search", (
+        "the first display name should be kept"
+    )
+    assert [h.concept_id for h in learner.learning_history] == [
+        "binary_search", "binary_search"
+    ]
+
+
+def test_learn_uses_the_canonical_id_for_lookup():
+    """Test 8 — /learn resolves history through the id, not the name."""
+    reset()
+    seed_binary_search("L001")
+    install_stubs("  BINARY   search ")  # agent spells it differently
+
+    orchestrator.build_learning_session("L001", "explain binary search")
+
+    ctx = captured["plan_concept_context"]
+    assert ctx is not None, "a formatting variant must still resume history"
+    assert ctx.concept_id == "binary_search"
+    assert ctx.previous_attempts == 1
+    assert captured["assessment_concept_context"].concept_id == "binary_search"
+
+
+def test_respond_updates_the_same_canonical_concept():
+    """Test 10 — the answer lands on the session's concept, not a new one."""
+    reset()
+    seed_binary_search("L001")
+    install_stubs("Binary Search")
+
+    session = orchestrator.build_learning_session("L001", "Explain binary search")
+    assert session.concept.concept_id == "binary_search"
+
+    captured["stub_result"] = fake_result(0.8, "mastered")
+    captured["stub_decision"] = fake_decision(action="increase_difficulty")
+    outcome = orchestrator.process_learner_answer(
+        "L001", session.concept, session.plan, session.visual_explanation,
+        session.assessment.questions[0], "a better answer",
+    )
+
+    assert list(outcome.learner.concept_progress) == ["binary_search"]
+    assert outcome.learner.concept_progress["binary_search"].attempts == 2
+    assert [h.concept_id for h in outcome.learner.learning_history] == [
+        "binary_search", "binary_search"
+    ]
+
+
+def test_misconceptions_stay_attached_to_their_concept_id():
+    """Test 7 — misconception records never cross concept boundaries."""
+    reset()
+    answer_attempt(concept="Binary Search", demonstrated=[SORTEDNESS])
+    answer_attempt(concept="Heap", demonstrated=["Confuses heap with sorted array"])
+
+    progress = learner_model.get_or_create_learner("L001").concept_progress
+    assert set(progress) == {"binary_search", "heap"}
+    assert [m.misconception for m in progress["binary_search"].misconceptions] == [
+        SORTEDNESS
+    ]
+    assert [m.misconception for m in progress["heap"].misconceptions] == [
+        "Confuses heap with sorted array"
+    ]
+
+    binary = learner_model.build_concept_context("L001", "binary_search")
+    heap = learner_model.build_concept_context("L001", "heap")
+    assert SORTEDNESS not in heap.active_misconceptions
+    assert "Confuses heap with sorted array" not in binary.active_misconceptions
 
 
 # --------------------------------------------------------------------------
@@ -637,7 +773,7 @@ def test_assessment_prompt_frames_misconceptions_as_historical():
     """
     reset()
     seed_binary_search("L001")
-    ctx = learner_model.build_concept_context("L001", "Binary Search")
+    ctx = learner_model.build_concept_context("L001", "binary_search")
 
     sent = {}
 
@@ -681,7 +817,7 @@ def test_assessment_refuses_another_concepts_evidence():
     """The shared guard applies to the assessment agent too."""
     reset()
     seed_binary_search("L001")
-    binary_ctx = learner_model.build_concept_context("L001", "Binary Search")
+    binary_ctx = learner_model.build_concept_context("L001", "binary_search")
 
     try:
         assessment_agent.create_assessment(
@@ -689,7 +825,7 @@ def test_assessment_refuses_another_concepts_evidence():
             concept_context=binary_ctx,
         )
     except ValueError as exc:
-        assert "Binary Search" in str(exc) and "Heap" in str(exc)
+        assert "binary_search" in str(exc) and "heap" in str(exc)
     else:
         raise AssertionError("assessment must reject a mismatched context")
 
@@ -706,11 +842,11 @@ def test_learn_stays_side_effect_free_for_a_resumed_concept():
 
     after = learner_model.get_or_create_learner("L001")
     assert after == before, "/learn must not touch learner evidence"
-    assert after.concept_progress["Binary Search"].attempts == 1
-    assert after.concept_progress["Binary Search"].mastery_score == 0.3
+    assert after.concept_progress["binary_search"].attempts == 1
+    assert after.concept_progress["binary_search"].mastery_score == 0.3
     assert [
         m.misconception
-        for m in after.concept_progress["Binary Search"].misconceptions
+        for m in after.concept_progress["binary_search"].misconceptions
     ] == ["Does not understand sortedness"]
     assert len(after.learning_history) == 1
     assert after.current_level == "beginner"
@@ -732,11 +868,11 @@ def test_respond_still_records_evidence_after_a_resumed_lesson():
         session.assessment.questions[0], "a much better answer",
     )
 
-    progress = outcome.learner.concept_progress["Binary Search"]
+    progress = outcome.learner.concept_progress["binary_search"]
     assert progress.attempts == 2
     assert progress.mastery_score == 0.8
     assert len(outcome.learner.learning_history) == 2
-    assert list(outcome.learner.concept_progress) == ["Binary Search"]
+    assert list(outcome.learner.concept_progress) == ["binary_search"]
 
 
 # --------------------------------------------------------------------------
@@ -749,7 +885,7 @@ SORTEDNESS = "Does not understand sortedness"
 def record_for(learner_id, concept, text):
     progress = learner_model.get_or_create_learner(
         learner_id
-    ).concept_progress[concept]
+    ).concept_progress[concept_id_for(concept)]
     for record in progress.misconceptions:
         if record.misconception == text:
             return record
@@ -761,7 +897,7 @@ def answer_attempt(learner_id="L001", concept="Binary Search",
                    understanding="struggling"):
     """One evaluated answer, straight through the real update path."""
     return update_learner_from_result(
-        learner_id, concept,
+        learner_id, fake_concept(concept),
         fake_result(score, understanding, demonstrated),
         fake_decision(), explanation_style="visual step-by-step",
         checked_misconception=checked,
@@ -786,7 +922,7 @@ def test_repeating_a_misconception_does_not_duplicate_it():
 
     progress = learner_model.get_or_create_learner(
         "L001"
-    ).concept_progress["Binary Search"]
+    ).concept_progress["binary_search"]
     assert len(progress.misconceptions) == 1, progress.misconceptions
     assert progress.misconceptions[0].misconception == SORTEDNESS
     assert progress.misconceptions[0].first_observed_attempt == 1
@@ -854,7 +990,7 @@ def test_a_resolved_misconception_can_reopen():
     assert record.first_observed_attempt == 1
     progress = learner_model.get_or_create_learner(
         "L001"
-    ).concept_progress["Binary Search"]
+    ).concept_progress["binary_search"]
     assert len(progress.misconceptions) == 1, "reopening must not duplicate"
 
 
@@ -864,7 +1000,7 @@ def test_context_separates_active_from_resolved():
     answer_attempt(demonstrated=["Confuses midpoint with median"],
                    checked=SORTEDNESS, score=0.6, understanding="partial")
 
-    ctx = learner_model.build_concept_context("L001", "Binary Search")
+    ctx = learner_model.build_concept_context("L001", "binary_search")
     assert ctx.active_misconceptions == ["Confuses midpoint with median"]
     assert ctx.resolved_misconceptions == [SORTEDNESS]
 
@@ -878,8 +1014,8 @@ def test_misconception_state_is_isolated_per_concept():
     answer_attempt(concept="Binary Search", demonstrated=[],
                    checked=SORTEDNESS, score=0.9, understanding="mastered")
 
-    binary = learner_model.build_concept_context("L001", "Binary Search")
-    heap = learner_model.build_concept_context("L001", "Heap")
+    binary = learner_model.build_concept_context("L001", "binary_search")
+    heap = learner_model.build_concept_context("L001", "heap")
 
     assert binary.resolved_misconceptions == [SORTEDNESS]
     assert binary.active_misconceptions == []
@@ -909,7 +1045,7 @@ def test_respond_flow_records_the_questions_misconception_target():
         probing_question, "Because otherwise you cannot discard a half.",
     )
 
-    records = outcome.learner.concept_progress["Binary Search"].misconceptions
+    records = outcome.learner.concept_progress["binary_search"].misconceptions
     assert len(records) == 1
     assert records[0].status == "resolved"
     assert records[0].last_checked_attempt == 2
@@ -929,7 +1065,7 @@ def test_respond_without_a_target_leaves_state_alone():
         session.assessment.questions[0], "a good answer",
     )
 
-    records = outcome.learner.concept_progress["Binary Search"].misconceptions
+    records = outcome.learner.concept_progress["binary_search"].misconceptions
     assert records[0].status == "active", (
         "an untargeted question must not resolve anything"
     )
@@ -972,7 +1108,7 @@ def test_assessment_prompt_lists_only_active_misconceptions():
     answer_attempt(demonstrated=[SORTEDNESS, "Confuses midpoint with median"])
     answer_attempt(demonstrated=["Confuses midpoint with median"],
                    checked=SORTEDNESS, score=0.6, understanding="partial")
-    ctx = learner_model.build_concept_context("L001", "Binary Search")
+    ctx = learner_model.build_concept_context("L001", "binary_search")
 
     sent = {}
 

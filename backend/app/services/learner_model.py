@@ -20,7 +20,11 @@ from app.models.learner import (
     MisconceptionRecord,
     _match_key,
 )
-from app.models.learning import AdaptationDecision, AssessmentResult
+from app.models.learning import (
+    AdaptationDecision,
+    AssessmentResult,
+    ConceptAnalysis,
+)
 
 _learners: dict[str, LearnerProfile] = {}
 
@@ -39,57 +43,32 @@ def reset() -> None:
     _learners.clear()
 
 
-def _normalize_concept(concept: str) -> str:
-    """Key used only for MATCHING concept names, never for storage.
-
-    Stored keys keep their original display casing, so profiles already
-    in memory and any API response shape are unaffected. This does not
-    resolve genuinely different names for the same idea (e.g. 'Binary
-    Search Algorithm'); that needs real concept identity, deliberately
-    out of scope here.
-
-    Shares one implementation with ConceptLearningContext's own matching
-    so the two can never disagree about whether names refer to the same
-    concept.
-    """
-    return _match_key(concept)
-
-
-def find_concept_key(learner: LearnerProfile, concept: str) -> str | None:
-    """Return the stored key matching `concept`, or None if never attempted."""
-    if concept in learner.concept_progress:
-        return concept
-    target = _normalize_concept(concept)
-    for key in learner.concept_progress:
-        if _normalize_concept(key) == target:
-            return key
-    return None
-
-
 def build_concept_context(
-    learner_id: str, concept: str
+    learner_id: str, concept_id: str
 ) -> ConceptLearningContext | None:
     """Gather what this learner already did on ONE concept.
+
+    Looked up by canonical concept_id, so a differently-spelled name for
+    the same concept still finds the same history — and no name-matching
+    is needed here at all.
 
     Returns None when they have never attempted it, which is what keeps a
     brand-new concept free of any prior-concept evidence: there is simply
     nothing to pass on.
 
-    Reads a single ConceptProgress and only the history entries tagged
-    with that same concept, so no other concept's evidence can be picked
+    Reads a single ConceptProgress and only the history entries carrying
+    that same concept_id, so no other concept's evidence can be picked
     up along the way.
     """
     learner = get_or_create_learner(learner_id)
-    key = find_concept_key(learner, concept)
-    if key is None:
+    progress = learner.concept_progress.get(concept_id)
+    if progress is None:
         return None
 
-    progress = learner.concept_progress[key]
-    target = _normalize_concept(key)
     entries = [
         entry
         for entry in learner.learning_history
-        if _normalize_concept(entry.concept) == target
+        if entry.concept_id == concept_id
     ]
 
     actions: list[str] = []
@@ -97,6 +76,7 @@ def build_concept_context(
         _add_unique(actions, entry.adaptation_action)
 
     return ConceptLearningContext(
+        concept_id=progress.concept_id,
         concept=progress.concept,
         previous_mastery_score=progress.mastery_score,
         previous_attempts=progress.attempts,
@@ -151,7 +131,11 @@ def build_learner_context(learner_id: str) -> LearnerContext:
 
     return LearnerContext(
         current_level=learner.current_level,
-        concepts_studied=sorted(learner.concept_progress),
+        # Display names, not ids: this goes into a prompt for a model to
+        # read, and 'Binary Search' reads better than 'binary_search'.
+        concepts_studied=sorted(
+            progress.concept for progress in learner.concept_progress.values()
+        ),
         explanation_styles_used=styles_used,
         styles_that_led_to_mastery=led_to_mastery,
         styles_that_led_to_struggling=led_to_struggling,
@@ -249,7 +233,7 @@ def _step_level(current: Level, target: Level) -> Level:
 
 def update_learner_from_result(
     learner_id: str,
-    concept: str,
+    concept: ConceptAnalysis,
     assessment_result: AssessmentResult,
     adaptation_decision: AdaptationDecision,
     explanation_style: str | None = None,
@@ -265,17 +249,21 @@ def update_learner_from_result(
     target, if it had one. It is what allows a past misconception to be
     marked resolved: without it, evidence of absence is not evidence of
     resolution.
+
+    Takes the whole ConceptAnalysis rather than an id and a name, so the
+    identity used as the storage key and the name stored for display
+    always come from the same object and cannot be mismatched.
     """
     learner = get_or_create_learner(learner_id)
 
-    # Match an existing record even if the agent's casing differs this
-    # time, so a resumed concept updates its own progress instead of
-    # forking a near-duplicate entry. The original key is kept.
-    key = find_concept_key(learner, concept)
-    if key is None:
-        key = concept
-        learner.concept_progress[key] = ConceptProgress(concept=concept)
-    progress = learner.concept_progress[key]
+    # Keyed by canonical identity, so a differently-spelled name for the
+    # same concept updates this record instead of forking a new one.
+    progress = learner.concept_progress.get(concept.concept_id)
+    if progress is None:
+        progress = ConceptProgress(
+            concept_id=concept.concept_id, concept=concept.concept
+        )
+        learner.concept_progress[concept.concept_id] = progress
 
     score = _clamp_score(assessment_result.score)
 
@@ -297,7 +285,8 @@ def update_learner_from_result(
 
     learner.learning_history.append(
         LearningHistory(
-            concept=concept,
+            concept_id=concept.concept_id,
+            concept=concept.concept,
             score=score,
             understanding=assessment_result.understanding,
             adaptation_action=adaptation_decision.action,

@@ -61,11 +61,12 @@ def build_learning_session(learner_id: str, prompt: str) -> LearningSession:
 
     concept = analyze_concept(prompt)
 
-    # Only now can prior progress be looked up: the concept's canonical
-    # name comes from the agent, not from the learner's raw prompt.
+    # Only now can prior progress be looked up: the canonical
+    # concept_id is derived from the agent's concept name, not from
+    # the learner's raw prompt.
     # None here means this concept is new to them, which is exactly what
     # keeps a new concept free of any other concept's evidence.
-    concept_context = build_concept_context(learner_id, concept.concept)
+    concept_context = build_concept_context(learner_id, concept.concept_id)
 
     plan = create_learning_plan(
         concept,
@@ -117,7 +118,7 @@ def process_learner_answer(
 
     learner = update_learner_from_result(
         learner_id=learner_id,
-        concept=concept.concept,
+        concept=concept,
         assessment_result=result,
         adaptation_decision=decision,
         explanation_style=plan.explanation_style,

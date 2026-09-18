@@ -8,8 +8,9 @@ without importing that agent's prompt/call logic.
 
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, computed_field
 
+from app.models.identity import concept_id_for
 from app.models.learner import (
     ConceptLearningContext,
     LearnerContext,
@@ -21,6 +22,20 @@ class ConceptAnalysis(BaseModel):
     """Output of the Concept Analysis Agent: what the learner needs to understand."""
 
     concept: str = Field(description="The core concept name, title-cased")
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def concept_id(self) -> str:
+        """Stable internal identity, derived from the display name.
+
+        Computed rather than stored on purpose. Gemini is never asked
+        for it, so it cannot invent an arbitrary one; it cannot drift
+        out of step with `concept`; and because Pydantic ignores it on
+        input, a client cannot send an id that disagrees with the name
+        it accompanies. The learner model keys history by this.
+        """
+        return concept_id_for(self.concept)
+
     difficulty: str = Field(
         description="One of: beginner, intermediate, advanced"
     )

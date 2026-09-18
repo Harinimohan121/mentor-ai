@@ -38,7 +38,7 @@ def create_learning_plan(
     skipping foundations.
     """
     if concept_context is not None:
-        concept_context.ensure_is_about(concept.concept)
+        concept_context.ensure_is_about(concept.concept_id)
 
     prompt = (
         "Create a step-by-step learning plan for teaching this concept:\n\n"

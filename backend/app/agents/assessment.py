@@ -63,7 +63,7 @@ def create_assessment(
     before.
     """
     if concept_context is not None:
-        concept_context.ensure_is_about(concept.concept)
+        concept_context.ensure_is_about(concept.concept_id)
 
     prompt = (
         "Write assessment questions for a learner who has just been taught "
