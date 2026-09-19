@@ -5,6 +5,11 @@
  * browser. Two fields are marked internal: they arrive in the payload
  * because the backend serializes whole models, but they are application
  * plumbing and must never be rendered to a learner.
+ *
+ * Note what is absent. There is no `correct_option_id` on a question the
+ * learner is about to answer, because the backend never sends one — the
+ * answer key stays on the server and is reached through `assessment_id`.
+ * It appears only on a QuestionOutcome, which exists after submission.
  */
 
 export type Understanding = "struggling" | "partial" | "mastered";
@@ -17,7 +22,14 @@ export type AdaptationAction =
 
 export type VisualState = "default" | "highlighted" | "eliminated" | "found";
 
-export type QuestionType = "conceptual" | "application" | "recall";
+export type QuestionType =
+  | "conceptual"
+  | "application"
+  | "reasoning"
+  | "prediction"
+  | "recall";
+
+export type OptionId = "A" | "B" | "C" | "D";
 
 export interface ConceptAnalysis {
   concept: string;
@@ -27,6 +39,17 @@ export interface ConceptAnalysis {
   prerequisites: string[];
   subtopics: string[];
   learning_objective: string;
+}
+
+/** The written explanation — what Text mode shows. */
+export interface ConceptExplanation {
+  title: string;
+  overview: string;
+  why_it_matters: string;
+  key_idea: string;
+  how_it_works: string[];
+  example: string;
+  important_points: string[];
 }
 
 export interface LearningPlan {
@@ -46,6 +69,7 @@ export interface VisualStep {
   explanation: string;
 }
 
+/** The animation source — what Visual mode plays. */
 export interface VisualExplanation {
   visual_type: string;
   title: string;
@@ -53,16 +77,24 @@ export interface VisualExplanation {
   steps: VisualStep[];
 }
 
-export interface AssessmentQuestion {
+export interface AnswerOption {
+  id: OptionId;
+  text: string;
+}
+
+/** One question as the learner sees it: options, and no key. */
+export interface QuestionForLearner {
+  number: number;
   question: string;
   type: QuestionType;
   difficulty: string;
-  /** Internal bookkeeping for misconception tracking. Never display. */
-  misconception_target: string | null;
+  options: AnswerOption[];
 }
 
-export interface Assessment {
-  questions: AssessmentQuestion[];
+export interface LearnerAssessment {
+  /** Opaque handle for the server-side assessment. Carries no meaning. */
+  assessment_id: string;
+  questions: QuestionForLearner[];
 }
 
 export interface LearnerContext {
@@ -88,11 +120,30 @@ export interface ConceptLearningContext {
 /** Response of POST /learn */
 export interface LearningSession {
   concept: ConceptAnalysis;
+  explanation: ConceptExplanation;
   plan: LearningPlan;
   visual_explanation: VisualExplanation;
-  assessment: Assessment;
+  assessment: LearnerAssessment;
   learner_context: LearnerContext;
   concept_context: ConceptLearningContext | null;
+}
+
+/** How one question went. Only ever received after submitting. */
+export interface QuestionOutcome {
+  number: number;
+  question: string;
+  options: AnswerOption[];
+  selected_option_id: OptionId | null;
+  correct_option_id: OptionId;
+  is_correct: boolean;
+  answer_explanation: string;
+}
+
+export interface AssessmentReview {
+  correct_count: number;
+  total_questions: number;
+  outcomes: QuestionOutcome[];
+  score: number;
 }
 
 export interface AssessmentResult {
@@ -135,6 +186,7 @@ export interface LearnerProfile {
 
 /** Response of POST /learn/respond */
 export interface AdaptationOutcome {
+  review: AssessmentReview;
   result: AssessmentResult;
   decision: AdaptationDecision;
   learner: LearnerProfile;
@@ -147,19 +199,35 @@ export interface LearnRequest {
   prompt: string;
 }
 
+export interface SubmittedAnswer {
+  number: number;
+  selected_option_id: OptionId | null;
+}
+
+/**
+ * Every answer from one sitting, sent together.
+ *
+ * One submission is one learning attempt. The backend records a single
+ * attempt from it however many questions it holds, which is why the
+ * learner answers the whole set before anything is sent.
+ */
+export interface AssessmentSubmission {
+  assessment_id: string;
+  answers: SubmittedAnswer[];
+}
+
 /**
  * Request body of POST /learn/respond.
  *
- * The backend is stateless per request apart from the learner model, so
- * the client hands back the session objects it was given, unmodified.
- * Note `question` and `answer` are singular: the API grades one answer
- * per call, and each call records one attempt.
+ * The backend is stateless per request apart from the learner model and
+ * the pending assessment, so the client hands back the session objects it
+ * was given, unmodified. The assessment is named by handle rather than
+ * sent back, because the browser was never given its answer key.
  */
 export interface RespondRequest {
   learner_id: string;
   concept: ConceptAnalysis;
   plan: LearningPlan;
   visual_explanation: VisualExplanation;
-  question: AssessmentQuestion;
-  answer: string;
+  submission: AssessmentSubmission;
 }

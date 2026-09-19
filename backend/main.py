@@ -3,24 +3,29 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from app.agents.adaptation import decide_adaptation
-from app.agents.assessment import create_assessment, evaluate_answer
+from app.agents.assessment import create_assessment, evaluate_assessment
 from app.agents.concept_analysis import analyze_concept
+from app.agents.concept_explanation import create_concept_explanation
 from app.config import settings
 from app.models.learning import (
     AdaptationDecision,
     AdaptationOutcome,
     Assessment,
-    AssessmentQuestion,
     AssessmentResult,
+    AssessmentSubmission,
     ConceptAnalysis,
+    ConceptExplanation,
     LearningPlan,
     LearningSession,
+    SubmittedAnswer,
     VisualExplanation,
+    grade_submission,
 )
 from app.orchestration.orchestrator import (
     build_learning_session,
-    process_learner_answer,
+    process_assessment_submission,
 )
+from app.services.assessment_store import UnknownAssessment
 from app.services.gemini import generate_reply
 
 app = FastAPI(
@@ -107,11 +112,17 @@ def learn(request: LearnRequest):
 
 
 class RespondRequest(BaseModel):
-    """The learner's answer, plus the session context it belongs to.
+    """A whole completed assessment, plus the session context it belongs to.
 
     The client passes back what /learn already gave it, which is what lets
-    the request itself stay stateless — the only server-side state is the
-    learner model, keyed by learner_id.
+    the request itself stay stateless for everything that is safe to send.
+    The assessment is the exception: its answer key never went to the
+    browser, so the submission names it by handle and the server looks it
+    up.
+
+    One request is one attempt. Every question is answered here and
+    submitted together, so the learner model records a single attempt
+    rather than one per question.
     """
 
     learner_id: str = Field(
@@ -120,22 +131,42 @@ class RespondRequest(BaseModel):
     concept: ConceptAnalysis
     plan: LearningPlan
     visual_explanation: VisualExplanation
-    question: AssessmentQuestion
-    answer: str
+    submission: AssessmentSubmission
 
 
 @app.post("/learn/respond", response_model=AdaptationOutcome)
 def respond(request: RespondRequest):
-    """Grade the learner's answer, decide what changes, and update their profile."""
+    """Mark the assessment, decide what changes, and update their profile."""
     try:
-        return process_learner_answer(
+        return process_assessment_submission(
             request.learner_id,
             request.concept,
             request.plan,
             request.visual_explanation,
-            request.question,
-            request.answer,
+            request.submission,
         )
+    except UnknownAssessment as exc:
+        # The handle is the client's to get right, and the usual cause is
+        # a server restart rather than a bug — 404 rather than 500 so the
+        # frontend can tell the learner to start the lesson again.
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+class ExplanationRequest(BaseModel):
+    concept: ConceptAnalysis
+
+
+@app.post("/agents/concept-explanation", response_model=ConceptExplanation)
+def concept_explanation(request: ExplanationRequest):
+    """Debug route: write the structured explanation for one concept.
+
+    Unpersonalized — no learner context is passed, so this is the plain
+    explanation rather than the one /learn produces for a given learner.
+    """
+    try:
+        return create_concept_explanation(request.concept)
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -146,30 +177,50 @@ class AssessmentRequest(BaseModel):
     concept: ConceptAnalysis
     plan: LearningPlan
     visual_explanation: VisualExplanation
+    explanation: ConceptExplanation | None = None
 
 
 @app.post("/agents/assessment", response_model=Assessment)
 def assessment(request: AssessmentRequest):
-    """Stage 1 debug route: generate questions for an already-taught concept."""
+    """Stage 1 debug route: generate questions for an already-taught concept.
+
+    Returns the FULL assessment, answer key included. That is the point
+    of a debug route and the reason it is not the one the frontend uses:
+    /learn returns the learner-facing view instead.
+    """
     try:
         return create_assessment(
-            request.concept, request.plan, request.visual_explanation
+            request.concept,
+            request.plan,
+            request.visual_explanation,
+            explanation=request.explanation,
         )
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
-class EvaluateAnswerRequest(BaseModel):
+class EvaluateAssessmentRequest(BaseModel):
+    """Debug shape: the assessment is passed in rather than looked up.
+
+    /learn/respond names a stored assessment by handle so the key stays
+    server-side. Here the caller already has the full assessment — they
+    just generated it — so it goes in the body and no store is involved.
+    """
+
     concept: ConceptAnalysis
-    question: AssessmentQuestion
-    answer: str
+    assessment: Assessment
+    answers: list[SubmittedAnswer]
 
 
 @app.post("/agents/assessment/evaluate", response_model=AssessmentResult)
-def evaluate(request: EvaluateAnswerRequest):
-    """Stage 2 debug route: grade one learner answer and surface misconceptions."""
+def evaluate(request: EvaluateAssessmentRequest):
+    """Stage 2 debug route: mark a completed set and read what it shows."""
     try:
-        return evaluate_answer(request.concept, request.question, request.answer)
+        submission = AssessmentSubmission(
+            assessment_id="debug", answers=request.answers
+        )
+        review = grade_submission(request.assessment, submission)
+        return evaluate_assessment(request.concept, review)
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 

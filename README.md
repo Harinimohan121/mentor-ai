@@ -10,13 +10,19 @@ based on your answer.
 ```
 your request
    ↓  Concept Analysis      what do you actually need to learn?
+   ↓  Concept Explanation   what does that concept mean?
    ↓  Learning Planner      how should this learner be taught it?
-   ↓  Visual Explanation    what does that plan look like as a diagram?
-   ↓  Assessment            did it land?
+   ↓  Visual Explanation    what does that plan look like, animated?
+   ↓  Assessment            up to five questions — did it land?
    ↓  Adaptation            what should change next?
    ↓  Learner Model         what is worth remembering about this learner?
    ↺  teach again, differently
 ```
+
+You choose how to learn it. **Text** is the written explanation — what it
+is, why it matters, the key idea, how it works, a worked example. **Visual**
+plays the same concept as an animation you can pause, step through and
+replay. Then the same five questions either way.
 
 The learner model keeps mastery, misconceptions and which teaching styles have
 worked, so a second session on the same concept resumes rather than restarts,
@@ -48,7 +54,7 @@ GEMINI_MODEL=gemini-3.5-flash-lite
 
 A key comes from [Google AI Studio](https://aistudio.google.com/apikey). Check
 the free-tier request limit for whichever model you pick — one lesson costs
-about four model calls, and answering a question costs two or three more.
+about five model calls, and submitting an assessment costs two or three more.
 
 ### Frontend — React + Vite, port 5173
 
@@ -71,9 +77,10 @@ If you move the frontend off port 5173, add its origin to `CORS_ORIGINS` in
 cd backend
 .venv/Scripts/python tests/test_learner_context.py
 .venv/Scripts/python tests/test_learner_model.py
+.venv/Scripts/python tests/test_assessment_and_explanation.py
 ```
 
-172 tests, none of which call Gemini — the agents are stubbed, so the suite is
+236 tests, none of which call Gemini — the agents are stubbed, so the suite is
 free to run and safe to repeat.
 
 ```bash
@@ -90,7 +97,7 @@ backend/
     agents/                  one file per agent, none of which know each other
     models/                  the contracts agents pass between them
     orchestration/           the only place agents are sequenced
-    services/                Gemini client, and the learner model
+    services/                Gemini client, learner model, pending assessments
   tests/
 frontend/
   src/
@@ -98,7 +105,13 @@ frontend/
     components/              one per stage of the learning experience
 ```
 
-The frontend is a client and nothing more. It does not identify concepts, grade
+The frontend is a client and nothing more. It does not identify concepts, mark
 answers, track mastery or decide what to teach next — all of that is the
 backend's, and duplicating any of it in the browser would just create a second
 version that drifts.
+
+The assessment makes that literal. The browser is never sent the correct
+answers: the generated question set stays in memory on the server and the
+client is given an opaque handle to it, so marking is something only the
+backend can do. That memory is not a database — restart the server and any
+unanswered assessment is gone, along with every learner profile.

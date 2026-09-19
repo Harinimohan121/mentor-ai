@@ -19,16 +19,31 @@ const PHRASING: Record<AdaptationAction, string> = {
   reassess: "Let's check your understanding once more.",
 };
 
+/** What the backend actually does next, so the button can be honest. */
+const CONTINUE_LABEL: Record<AdaptationAction, string> = {
+  re_explain: "Show me another way →",
+  increase_difficulty: "Try the harder version →",
+  move_to_next: "Learn something else →",
+  reassess: "Start over on this →",
+};
+
 interface Props {
   decision: AdaptationDecision;
+  /** Omitted once the next explanation is already on screen. */
+  onContinue?: () => void;
 }
 
-export function AdaptationView({ decision }: Props) {
+export function AdaptationView({ decision, onContinue }: Props) {
   return (
     <section className="appear">
       <p className="eyebrow">Mentor's next step</p>
       <div className="adapt">
         <p className="adapt-line">{PHRASING[decision.action]}</p>
+        {onContinue && (
+          <button type="button" className="btn btn-primary" onClick={onContinue}>
+            {CONTINUE_LABEL[decision.action]}
+          </button>
+        )}
       </div>
     </section>
   );

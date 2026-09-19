@@ -151,18 +151,22 @@ def _add_unique(items: list[str], value: str | None) -> None:
 def _record_misconception_evidence(
     progress: ConceptProgress,
     demonstrated: list[str],
-    checked: str | None,
+    checked: list[str],
     attempt: int,
 ) -> None:
-    """Fold one answer's evidence into this concept's misconception records.
+    """Fold one attempt's evidence into this concept's misconception records.
 
     Two independent signals, deliberately not conflated:
 
-      demonstrated  what this answer actually revealed
-      checked       which past misconception the question set out to test
+      demonstrated  what this attempt actually revealed
+      checked       which past misconceptions its questions set out to test
+
+    `checked` is a list because one assessment asks several questions and
+    more than one of them may target a past misconception. Each is
+    settled on its own evidence; they are not pooled.
 
     A misconception is only ever marked resolved when it was explicitly
-    checked AND the answer showed no sign of it. Absence alone proves
+    checked AND the attempt showed no sign of it. Absence alone proves
     nothing — a learner not asked about something reveals nothing about
     it, so unchecked records keep the status they had.
     """
@@ -191,18 +195,18 @@ def _record_misconception_evidence(
             # Seen again — reopens it if a previous check had resolved it.
             record.status = "active"
 
-    if checked:
-        record = by_key.get(_match_key(checked))
-        if record is not None:
+    for target in checked:
+        key = _match_key(target)
+        if not key:
+            continue
+        record = by_key.get(key)
+        if record is None:
             # An unmatched target changes nothing: better to leave a
             # record active than to resolve one on a name we cannot
             # confidently tie to it.
-            record.last_checked_attempt = attempt
-            record.status = (
-                "active"
-                if _match_key(checked) in demonstrated_keys
-                else "resolved"
-            )
+            continue
+        record.last_checked_attempt = attempt
+        record.status = "active" if key in demonstrated_keys else "resolved"
 
 
 # Weight given to the newest assessment when updating mastery.
@@ -265,24 +269,30 @@ def update_learner_from_result(
     assessment_result: AssessmentResult,
     adaptation_decision: AdaptationDecision,
     explanation_style: str | None = None,
-    checked_misconception: str | None = None,
+    checked_misconceptions: list[str] | None = None,
 ) -> LearnerProfile:
     """Record one evaluated attempt against a learner's profile.
+
+    Called once per completed assessment, not once per question. A
+    five-question sitting is five pieces of evidence about one attempt:
+    attempts goes up by one, mastery moves once, and one history entry is
+    written. Updating per question would let the length of the question
+    set drive the mastery estimate.
 
     `explanation_style` is the style the learner just worked through. The
     decision's new_explanation_style is recorded too when present, since
     that explanation actually gets generated — both count as tried.
 
-    `checked_misconception` is the answered question's misconception
-    target, if it had one. It is what allows a past misconception to be
-    marked resolved: without it, evidence of absence is not evidence of
-    resolution.
+    `checked_misconceptions` are the misconception targets of the
+    questions the learner actually answered. They are what allows a past
+    misconception to be marked resolved: without them, evidence of
+    absence is not evidence of resolution.
 
     Takes the whole ConceptAnalysis rather than an id and a name, so the
     identity used as the storage key and the name stored for display
     always come from the same object and cannot be mismatched.
 
-    One answered question yields three distinct things, kept distinct:
+    One completed assessment yields three distinct things, kept distinct:
 
       assessment_result.score          what this one attempt scored
       assessment_result.understanding  how the grader read this attempt
@@ -320,7 +330,7 @@ def update_learner_from_result(
     _record_misconception_evidence(
         progress,
         demonstrated=assessment_result.misconceptions,
-        checked=checked_misconception,
+        checked=checked_misconceptions or [],
         attempt=progress.attempts,
     )
 

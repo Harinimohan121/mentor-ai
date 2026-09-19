@@ -12,9 +12,10 @@ import { useEffect, useState } from "react";
 
 const STAGES = [
   "Understanding your request",
+  "Writing the explanation",
   "Preparing your learning path",
   "Building a visual explanation",
-  "Preparing your assessment",
+  "Writing your questions",
 ];
 
 const STAGE_MS = 5200;

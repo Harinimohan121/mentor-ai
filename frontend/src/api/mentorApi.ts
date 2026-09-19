@@ -90,15 +90,23 @@ export function startLearning(
 }
 
 /**
- * Submit one answer for grading and adaptation.
+ * Submit a completed assessment for marking, grading and adaptation.
+ *
+ * Every answer goes in one request, because one sitting is one learning
+ * attempt: sending them one at a time would record five attempts and let
+ * the length of the question set drive the learner's mastery estimate.
  *
  * The session objects go back untouched, exactly as /learn returned them.
+ * The assessment itself does not: the browser never received its answer
+ * key, so the submission names it by handle and the server looks it up.
  */
-export function submitAnswer(request: RespondRequest): Promise<AdaptationOutcome> {
+export function submitAssessment(
+  request: RespondRequest,
+): Promise<AdaptationOutcome> {
   return post<RespondRequest, AdaptationOutcome>(
     "/learn/respond",
     request,
-    "We couldn't evaluate your answer. Please try again.",
+    "We couldn't evaluate your answers. Please try again.",
   );
 }
 

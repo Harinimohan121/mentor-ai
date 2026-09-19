@@ -2,41 +2,46 @@
 
 Two phases, because adapting requires something to adapt to:
 
-  build_learning_session()    Concept -> Plan -> Visual -> Assessment
-                              (the learner has not answered anything yet;
-                              their general context personalizes the plan)
+  build_learning_session()         Concept -> Explanation -> Plan ->
+                                   Visual -> Assessment
+                                   (the learner has answered nothing yet;
+                                   their general context personalizes it)
 
-  process_learner_answer()    Evaluate -> Adapt -> record against the
-                              learner model -> carry out the decision
-                              (runs once the learner submits an answer)
+  process_assessment_submission()  Mark -> Evaluate -> Adapt -> record
+                                   against the learner model -> carry out
+                                   the decision
+                                   (runs once the learner submits)
 
-Only the respond phase touches the learner model: asking to be taught
+Only the submission phase touches the learner model: asking to be taught
 something says nothing about what the learner knows, so /learn records
-nothing. The evidence comes from an answer.
+nothing. The evidence comes from a completed assessment.
 
-Deliberately stateless: nothing here remembers a learner between calls, so
-there is no attempt counter and no re-explain loop yet. The Adaptation
-Agent's decision is returned to the caller rather than executed, and the
-caller drives the next step. Attempt limits and re-teaching strategies
-belong with the session/database layer, not here.
+Deliberately stateless apart from two in-memory services — the learner
+model, which is what Mentor remembers about people, and the assessment
+store, which holds the answer key so it never reaches the browser.
+Nothing here remembers a session between calls, so there is no attempt
+counter and no re-explain loop yet; the caller drives the next step.
 
 main.py should only ever call functions from this module for multi-agent
 flows; it should never import two agents itself and call them in sequence.
 """
 
 from app.agents.adaptation import decide_adaptation
-from app.agents.assessment import create_assessment, evaluate_answer
+from app.agents.assessment import create_assessment, evaluate_assessment
 from app.agents.concept_analysis import analyze_concept
+from app.agents.concept_explanation import create_concept_explanation
 from app.agents.learning_planner import create_learning_plan
 from app.agents.visual_explanation import create_visual_explanation
 from app.models.learning import (
     AdaptationOutcome,
-    AssessmentQuestion,
+    AssessmentSubmission,
     ConceptAnalysis,
     LearningPlan,
     LearningSession,
     VisualExplanation,
+    grade_submission,
 )
+from app.services.assessment_store import get_assessment, store_assessment
 from app.services.learner_model import (
     build_concept_context,
     build_learner_context,
@@ -45,17 +50,24 @@ from app.services.learner_model import (
 
 
 def build_learning_session(learner_id: str, prompt: str) -> LearningSession:
-    """Teach a concept: analyze it, plan it, visualize it, then ask about it.
+    """Teach a concept: analyze it, explain it, plan it, visualize it, ask about it.
 
-    The learner's accumulated general experience informs the plan. Only
-    general experience: LearnerContext cannot carry another concept's
-    mastery, so asking about Heaps after struggling at Binary Search does
-    not start Heaps at a handicap.
+    Both ways of learning the concept are produced. The learner picks
+    between reading the explanation and watching the visualization once
+    they can see what the concept is, and Mentor does not know in advance
+    which they will choose — so it cannot generate only one. That costs a
+    model call the learner may never look at, which is the price of
+    letting them choose after seeing the concept rather than before.
 
-    Still records nothing against the learner. A profile is created if this
-    learner is new, but requesting a lesson is not evidence of learning —
-    concept_progress stays empty until an answer is graded in
-    process_learner_answer().
+    The learner's accumulated general experience informs the plan and how
+    the explanation is pitched. Only general experience: LearnerContext
+    cannot carry another concept's mastery, so asking about Heaps after
+    struggling at Binary Search does not start Heaps at a handicap.
+
+    Still records nothing against the learner. A profile is created if
+    this learner is new, but requesting a lesson is not evidence of
+    learning — concept_progress stays empty until an assessment is graded
+    in process_assessment_submission().
     """
     learner_context = build_learner_context(learner_id)
 
@@ -68,6 +80,11 @@ def build_learning_session(learner_id: str, prompt: str) -> LearningSession:
     # keeps a new concept free of any other concept's evidence.
     concept_context = build_concept_context(learner_id, concept.concept_id)
 
+    explanation = create_concept_explanation(
+        concept,
+        learner_context=learner_context,
+        concept_context=concept_context,
+    )
     plan = create_learning_plan(
         concept,
         learner_context=learner_context,
@@ -75,27 +92,41 @@ def build_learning_session(learner_id: str, prompt: str) -> LearningSession:
     )
     visual_explanation = create_visual_explanation(concept, plan)
     assessment = create_assessment(
-        concept, plan, visual_explanation, concept_context=concept_context
+        concept,
+        plan,
+        visual_explanation,
+        explanation=explanation,
+        concept_context=concept_context,
     )
+
+    # The generated assessment carries its own answer key, so it stays
+    # here; the learner gets the questions and a handle to the rest.
+    assessment_id = store_assessment(learner_id, concept.concept_id, assessment)
+
     return LearningSession(
         concept=concept,
+        explanation=explanation,
         plan=plan,
         visual_explanation=visual_explanation,
-        assessment=assessment,
+        assessment=assessment.for_learner(assessment_id),
         learner_context=learner_context,
         concept_context=concept_context,
     )
 
 
-def process_learner_answer(
+def process_assessment_submission(
     learner_id: str,
     concept: ConceptAnalysis,
     plan: LearningPlan,
     visual_explanation: VisualExplanation,
-    question: AssessmentQuestion,
-    answer: str,
+    submission: AssessmentSubmission,
 ) -> AdaptationOutcome:
-    """Grade the learner's answer, decide what to change, act, and remember.
+    """Mark the assessment, decide what to change, act, and remember.
+
+    One submission is one attempt, however many questions it held. The
+    learner model is updated exactly once here: five answers are five
+    pieces of evidence about a single sitting, and recording five
+    attempts would make a longer question set look like more practice.
 
     The Adaptation Agent only decides; interpreting its decision happens
     here. re_explain routes back through the Visual Explanation Agent,
@@ -103,18 +134,26 @@ def process_learner_answer(
     agent that makes explanations still makes this one. The learner model
     then records the evidence; no agent knows learners exist.
 
-    The grade drives the decision, and both drive the update. The
-    assessment result is what the learner just demonstrated, the
-    adaptation decision is what to do about it, and the learner model
-    turns the same result into mastery and misconception state on its
-    own terms — the decision never writes that state.
+    The marking drives the grade, the grade drives the decision, and both
+    drive the update. The assessment result is what the learner just
+    demonstrated, the adaptation decision is what to do about it, and the
+    learner model turns the same result into mastery and misconception
+    state on its own terms — the decision never writes that state.
     """
     # Read before writing: this is the learner's state as it stood BEFORE
-    # the answer, which is what makes it background the new evidence can
+    # the attempt, which is what makes it background the new evidence can
     # outrank rather than a restatement of it.
     prior_context = build_concept_context(learner_id, concept.concept_id)
 
-    result = evaluate_answer(concept, question, answer)
+    # The answer key never left the server, so marking starts by fetching
+    # the assessment this submission claims to answer. A handle issued
+    # for a different learner or concept is refused rather than marked.
+    assessment = get_assessment(
+        learner_id, concept.concept_id, submission.assessment_id
+    )
+
+    review = grade_submission(assessment, submission)
+    result = evaluate_assessment(concept, review)
     decision = decide_adaptation(
         concept, plan, visual_explanation, result,
         concept_context=prior_context,
@@ -123,7 +162,7 @@ def process_learner_answer(
     # Record the evidence before building anything from it. This attempt
     # is part of what the next lesson should be planned against: without
     # it, a re-plan would read the learner's mastery and open
-    # misconceptions as they stood BEFORE the answer that triggered the
+    # misconceptions as they stood BEFORE the attempt that triggered the
     # decision, and be told to raise the difficulty of someone whose
     # record still says they are struggling.
     learner = update_learner_from_result(
@@ -132,7 +171,7 @@ def process_learner_answer(
         assessment_result=result,
         adaptation_decision=decision,
         explanation_style=plan.explanation_style,
-        checked_misconception=question.misconception_target,
+        checked_misconceptions=review.checked_misconceptions(assessment),
     )
 
     # Carry out the decision rather than re-deciding it:
@@ -140,7 +179,7 @@ def process_learner_answer(
     #   re_explain          teach it again differently, same plan
     #   increase_difficulty re-plan harder, then teach the new plan
     #   move_to_next        no next concept exists to teach yet
-    #   reassess            asks for another question, not another lesson
+    #   reassess            asks for another question set, not another lesson
     #
     # Everything passed on comes from the decision untouched — the
     # orchestrator supplies no educational judgement of its own.
@@ -179,6 +218,7 @@ def process_learner_answer(
         )
 
     return AdaptationOutcome(
+        review=review,
         result=result,
         decision=decision,
         learner=learner,

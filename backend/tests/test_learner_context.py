@@ -18,6 +18,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from app.agents import adaptation as adaptation_agent
 from app.agents import assessment as assessment_agent
+from app.agents import concept_explanation as explanation_agent
 from app.agents import learning_planner as planner_agent
 from app.agents import visual_explanation as visual_agent
 from app.agents.learning_planner import create_learning_plan
@@ -25,19 +26,31 @@ from app.models.identity import concept_id_for
 from app.models.learner import ConceptLearningContext, LearnerContext
 from app.models.learning import (
     AdaptationDecision,
+    AnswerOption,
     Assessment,
+    AssessmentInvalid,
+    AssessmentJudgement,
     AssessmentQuestion,
     AssessmentResult,
     AssessmentResultInvalid,
+    AssessmentSubmission,
+    AssessmentSubmissionInvalid,
     ConceptAnalysis,
+    ConceptExplanation,
+    ConceptExplanationInvalid,
     LearningPlan,
+    MAX_QUESTIONS,
+    SubmittedAnswer,
     VisualElement,
     VisualExplanation,
     VisualStep,
+    grade_submission,
+    validate_assessment,
     validate_assessment_result,
+    validate_concept_explanation,
 )
 from app.orchestration import orchestrator
-from app.services import learner_model
+from app.services import assessment_store, learner_model
 from app.services.learner_model import (
     build_learner_context,
     reset,
@@ -84,9 +97,59 @@ def fake_visual(title="Stub visual"):
     )
 
 
-def fake_question():
+def fake_explanation(title="Heap"):
+    """A ConceptExplanation that clears the real validator."""
+    return ConceptExplanation(
+        title=title,
+        overview=(
+            "A stub overview, written long enough to clear the minimum "
+            "length the contract requires of a prose field."
+        ),
+        why_it_matters=(
+            "Without it you would have to do the slow thing instead, "
+            "which is the problem this concept removes."
+        ),
+        key_idea=(
+            "The single idea the whole concept rests on, stated at "
+            "sufficient length to be a real sentence."
+        ),
+        how_it_works=["First this.", "Then this.", "Finally this."],
+        example=(
+            "Take the values 1, 2 and 3, and follow what happens to each "
+            "of them in turn."
+        ),
+        important_points=["It has a cost.", "It needs a precondition."],
+    )
+
+
+def fake_options():
+    return [
+        AnswerOption(id="A", text="The correct account of it"),
+        AnswerOption(id="B", text="A plausible but wrong account"),
+        AnswerOption(id="C", text="Another plausible but wrong account"),
+        AnswerOption(id="D", text="A third plausible but wrong account"),
+    ]
+
+
+def fake_question(question="Why?", target=None, correct="A",
+                  type="conceptual"):
     return AssessmentQuestion(
-        question="Why?", type="conceptual", difficulty="beginner"
+        question=question,
+        options=fake_options(),
+        correct_option_id=correct,
+        answer_explanation="Because that is how the mechanism works.",
+        type=type,
+        difficulty="beginner",
+        misconception_target=target,
+    )
+
+
+def fake_assessment(questions=None):
+    """Two questions by default — the contract's minimum for a real set."""
+    return Assessment(
+        questions=list(questions)
+        if questions
+        else [fake_question(), fake_question("How?", type="application")]
     )
 
 
@@ -96,6 +159,21 @@ def fake_result(score=0.3, understanding="struggling", misconceptions=()):
         understanding=understanding,
         misconceptions=list(misconceptions),
         feedback="stub feedback",
+    )
+
+
+def plain_review(assessment=None, picked="A"):
+    """A marked review of the default stub assessment."""
+    assessment = assessment or fake_assessment()
+    return grade_submission(
+        assessment,
+        AssessmentSubmission(
+            assessment_id="t",
+            answers=[
+                SubmittedAnswer(number=number, selected_option_id=picked)
+                for number in range(1, len(assessment.questions) + 1)
+            ],
+        ),
     )
 
 
@@ -112,10 +190,20 @@ def fake_decision(action="re_explain", style=None, difficulty="beginner"):
 def install_stubs(concept_name="Heap"):
     """Swap every agent the orchestrator calls for a recording stub."""
     captured.clear()
+    # Pending assessments outlive a learner reset, so clear them too —
+    # otherwise handles pile up across the run.
+    assessment_store.reset()
 
     def _analyze(prompt):
         captured["prompt"] = prompt
         return fake_concept(concept_name)
+
+    def _explain(concept, learner_context=None, concept_context=None):
+        captured["explain_concept"] = concept
+        captured["explain_context"] = learner_context
+        captured["explain_concept_context"] = concept_context
+        captured["explain_calls"] = captured.get("explain_calls", 0) + 1
+        return fake_explanation(concept.concept)
 
     def _plan(concept, learner_context=None, concept_context=None,
               raise_difficulty_to=None):
@@ -145,12 +233,17 @@ def install_stubs(concept_name="Heap"):
         captured["visual_calls"] = captured.get("visual_calls", 0) + 1
         return fake_visual(title=f"generated for {adaptation_action}")
 
-    def _assessment(concept, plan, visual, concept_context=None):
+    def _assessment(concept, plan, visual, explanation=None,
+                    concept_context=None):
         captured["assessment_concept"] = concept
+        captured["assessment_explanation"] = explanation
         captured["assessment_concept_context"] = concept_context
-        return Assessment(questions=[fake_question()])
+        built = captured.get("stub_assessment") or fake_assessment()
+        captured["assessment_built"] = built
+        return built
 
-    def _evaluate(concept, question, answer):
+    def _evaluate(concept, review):
+        captured["evaluate_review"] = review
         return captured.get("stub_result", fake_result())
 
     def _adapt(concept, plan, visual, result, concept_context=None):
@@ -159,11 +252,41 @@ def install_stubs(concept_name="Heap"):
         return captured.get("stub_decision", fake_decision())
 
     orchestrator.analyze_concept = _analyze
+    orchestrator.create_concept_explanation = _explain
     orchestrator.create_learning_plan = _plan
     orchestrator.create_visual_explanation = _visual
     orchestrator.create_assessment = _assessment
-    orchestrator.evaluate_answer = _evaluate
+    orchestrator.evaluate_assessment = _evaluate
     orchestrator.decide_adaptation = _adapt
+
+
+def respond(learner_id, session, answers=None, picked="A"):
+    """Submit the whole assessment through the real orchestrator path.
+
+    Every question is answered unless `answers` says otherwise, because
+    an unanswered question deliberately checks nothing — leaving them
+    blank would quietly disable misconception resolution in every test
+    that relies on it.
+
+    Which option is picked rarely matters: the evaluation stub returns
+    whatever grade the test set. It matters for the marked review, which
+    is computed for real.
+    """
+    if answers is None:
+        answers = [
+            SubmittedAnswer(number=question.number, selected_option_id=picked)
+            for question in session.assessment.questions
+        ]
+    return orchestrator.process_assessment_submission(
+        learner_id,
+        session.concept,
+        session.plan,
+        session.visual_explanation,
+        AssessmentSubmission(
+            assessment_id=session.assessment.assessment_id,
+            answers=answers,
+        ),
+    )
 
 
 def seed_binary_search(learner_id="L001"):
@@ -320,14 +443,7 @@ def test_adaptive_respond_flow_is_unbroken():
         action="re_explain", style="counterexample-driven"
     )
 
-    outcome = orchestrator.process_learner_answer(
-        "L001",
-        session.concept,
-        session.plan,
-        session.visual_explanation,
-        session.assessment.questions[0],
-        "a weak answer",
-    )
+    outcome = respond("L001", session)
 
     assert outcome.result.score == 0.3
     assert outcome.decision.action == "re_explain"
@@ -361,10 +477,7 @@ def test_mastered_branch_is_challenged_not_re_explained():
         action="increase_difficulty", difficulty="intermediate"
     )
 
-    outcome = orchestrator.process_learner_answer(
-        "L001", session.concept, session.plan, session.visual_explanation,
-        session.assessment.questions[0], "a strong answer",
-    )
+    outcome = respond("L001", session)
 
     assert outcome.decision.action == "increase_difficulty"
     assert outcome.next_visual_explanation is not None
@@ -509,10 +622,7 @@ def test_assessing_a_resumed_concept_updates_the_same_progress():
     captured["stub_decision"] = fake_decision(
         action="increase_difficulty", difficulty="intermediate"
     )
-    outcome = orchestrator.process_learner_answer(
-        "L001", session.concept, session.plan, session.visual_explanation,
-        session.assessment.questions[0], "a much better answer",
-    )
+    outcome = respond("L001", session)
 
     keys = list(outcome.learner.concept_progress)
     assert keys == ["binary_search"], f"expected one entry, got {keys}"
@@ -538,10 +648,7 @@ def test_other_concepts_untouched_after_resumption():
     session = orchestrator.build_learning_session("L001", "Explain binary search")
     captured["stub_result"] = fake_result(0.8, "mastered")
     captured["stub_decision"] = fake_decision(action="increase_difficulty")
-    outcome = orchestrator.process_learner_answer(
-        "L001", session.concept, session.plan, session.visual_explanation,
-        session.assessment.questions[0], "better answer",
-    )
+    outcome = respond("L001", session)
 
     assert outcome.learner.concept_progress["binary_search"].mastery_score == 0.6
     assert outcome.learner.concept_progress["heap"] == heap_before
@@ -721,10 +828,7 @@ def test_respond_updates_the_same_canonical_concept():
 
     captured["stub_result"] = fake_result(0.8, "mastered")
     captured["stub_decision"] = fake_decision(action="increase_difficulty")
-    outcome = orchestrator.process_learner_answer(
-        "L001", session.concept, session.plan, session.visual_explanation,
-        session.assessment.questions[0], "a better answer",
-    )
+    outcome = respond("L001", session)
 
     assert list(outcome.learner.concept_progress) == ["binary_search"]
     assert outcome.learner.concept_progress["binary_search"].attempts == 2
@@ -819,7 +923,7 @@ def test_assessment_prompt_frames_misconceptions_as_historical():
     def _capture(prompt, schema, system_instruction=None):
         sent["prompt"] = prompt
         sent["system_instruction"] = system_instruction
-        return Assessment(questions=[fake_question()])
+        return fake_assessment()
 
     original = assessment_agent.generate_structured
     assessment_agent.generate_structured = _capture
@@ -902,10 +1006,7 @@ def test_respond_still_records_evidence_after_a_resumed_lesson():
     captured["stub_decision"] = fake_decision(
         action="increase_difficulty", difficulty="intermediate"
     )
-    outcome = orchestrator.process_learner_answer(
-        "L001", session.concept, session.plan, session.visual_explanation,
-        session.assessment.questions[0], "a much better answer",
-    )
+    outcome = respond("L001", session)
 
     progress = outcome.learner.concept_progress["binary_search"]
     assert progress.attempts == 2
@@ -938,12 +1039,12 @@ def record_for(learner_id, concept, text):
 def answer_attempt(learner_id="L001", concept="Binary Search",
                    demonstrated=(), checked=None, score=0.3,
                    understanding="struggling"):
-    """One evaluated answer, straight through the real update path."""
+    """One evaluated attempt, straight through the real update path."""
     return update_learner_from_result(
         learner_id, fake_concept(concept),
         fake_result(score, understanding, demonstrated),
         fake_decision(), explanation_style="visual step-by-step",
-        checked_misconception=checked,
+        checked_misconceptions=[checked] if checked else [],
     )
 
 
@@ -1072,21 +1173,21 @@ def test_respond_flow_records_the_questions_misconception_target():
     answer_attempt(demonstrated=[SORTEDNESS])
     install_stubs("Binary Search")
 
+    # The target now travels with the stored assessment rather than being
+    # handed in at submission time — the client never sees it.
+    captured["stub_assessment"] = fake_assessment([
+        fake_question(
+            "Why must the array be sorted before searching?",
+            target=SORTEDNESS,
+        ),
+        fake_question("How is the midpoint chosen?", type="application"),
+    ])
     session = orchestrator.build_learning_session("L001", "Explain binary search")
 
-    probing_question = AssessmentQuestion(
-        question="Why must the array be sorted before searching?",
-        type="conceptual",
-        difficulty="beginner",
-        misconception_target=SORTEDNESS,
-    )
     captured["stub_result"] = fake_result(0.9, "mastered")
     captured["stub_decision"] = fake_decision(action="increase_difficulty")
 
-    outcome = orchestrator.process_learner_answer(
-        "L001", session.concept, session.plan, session.visual_explanation,
-        probing_question, "Because otherwise you cannot discard a half.",
-    )
+    outcome = respond("L001", session)
 
     records = outcome.learner.concept_progress["binary_search"].misconceptions
     assert len(records) == 1
@@ -1103,10 +1204,7 @@ def test_respond_without_a_target_leaves_state_alone():
     captured["stub_result"] = fake_result(0.9, "mastered")
     captured["stub_decision"] = fake_decision(action="increase_difficulty")
 
-    outcome = orchestrator.process_learner_answer(
-        "L001", session.concept, session.plan, session.visual_explanation,
-        session.assessment.questions[0], "a good answer",
-    )
+    outcome = respond("L001", session)
 
     records = outcome.learner.concept_progress["binary_search"].misconceptions
     assert records[0].status == "active", (
@@ -1115,26 +1213,38 @@ def test_respond_without_a_target_leaves_state_alone():
 
 
 def test_grading_prompt_hides_the_misconception_target():
-    """The grader must not be told what to look for."""
+    """The grader must not be told what to look for.
+
+    Structurally guaranteed now rather than remembered: the grader is
+    handed the marked review, and QuestionOutcome has no
+    misconception_target field for one to leak through.
+    """
     reset()
     sent = {}
 
     def _capture(prompt, schema, system_instruction=None):
         sent["prompt"] = prompt
-        return fake_result(0.9, "mastered")
+        return AssessmentJudgement(
+            understanding="mastered", misconceptions=[], feedback="Good."
+        )
+
+    assessment = fake_assessment([
+        fake_question("Why must the array be sorted?", target=SORTEDNESS),
+        fake_question("How is the midpoint chosen?", type="application"),
+    ])
+    review = grade_submission(
+        assessment,
+        AssessmentSubmission(
+            assessment_id="t",
+            answers=[SubmittedAnswer(number=1, selected_option_id="A")],
+        ),
+    )
 
     original = assessment_agent.generate_structured
     assessment_agent.generate_structured = _capture
     try:
-        assessment_agent.evaluate_answer(
-            fake_concept("Binary Search"),
-            AssessmentQuestion(
-                question="Why must the array be sorted?",
-                type="conceptual",
-                difficulty="beginner",
-                misconception_target=SORTEDNESS,
-            ),
-            "Because otherwise you cannot discard half.",
+        assessment_agent.evaluate_assessment(
+            fake_concept("Binary Search"), review
         )
     finally:
         assessment_agent.generate_structured = original
@@ -1144,6 +1254,9 @@ def test_grading_prompt_hides_the_misconception_target():
         "priming the grader would destroy the resolution signal"
     )
     assert "misconception_target" not in sent["prompt"]
+    assert "misconception_target" not in review.model_dump_json(), (
+        "the review is shown to the learner; the target must not be in it"
+    )
 
 
 def test_assessment_prompt_lists_only_active_misconceptions():
@@ -1157,7 +1270,7 @@ def test_assessment_prompt_lists_only_active_misconceptions():
 
     def _capture(prompt, schema, system_instruction=None):
         sent["prompt"] = prompt
-        return Assessment(questions=[fake_question()])
+        return fake_assessment()
 
     original = assessment_agent.generate_structured
     assessment_agent.generate_structured = _capture
@@ -1202,7 +1315,7 @@ def assessment_prompt(**kwargs):
 
     def _capture(prompt, schema, system_instruction=None):
         sent["prompt"] = prompt
-        return Assessment(questions=[fake_question()])
+        return fake_assessment()
 
     original = assessment_agent.generate_structured
     assessment_agent.generate_structured = _capture
@@ -1245,12 +1358,16 @@ def test_every_agent_that_sends_a_concept_omits_its_id():
          lambda: planner_agent.create_learning_plan(concept)),
         (visual_agent, fake_visual(),
          lambda: visual_agent.create_visual_explanation(concept, fake_plan())),
-        (assessment_agent, Assessment(questions=[fake_question()]),
+        (assessment_agent, fake_assessment(),
          lambda: assessment_agent.create_assessment(
              concept, fake_plan(), fake_visual())),
-        (assessment_agent, fake_result(),
-         lambda: assessment_agent.evaluate_answer(
-             concept, fake_question(), "an answer")),
+        (assessment_agent,
+         AssessmentJudgement(understanding="partial", misconceptions=[],
+                             feedback="ok"),
+         lambda: assessment_agent.evaluate_assessment(
+             concept, plain_review())),
+        (explanation_agent, fake_explanation("Binary Search"),
+         lambda: explanation_agent.create_concept_explanation(concept)),
         (adaptation_agent, fake_decision(),
          lambda: adaptation_agent.decide_adaptation(
              concept, fake_plan(), fake_visual(), fake_result())),
@@ -1264,7 +1381,7 @@ def test_every_agent_that_sends_a_concept_omits_its_id():
         finally:
             module.generate_structured = original
 
-    assert len(sent["prompts"]) == 5
+    assert len(sent["prompts"]) == 6
     for prompt in sent["prompts"]:
         assert "Binary Search" in prompt
         assert "binary_search" not in prompt, prompt[:200]
@@ -1487,21 +1604,17 @@ def test_respond_end_to_end_updates_mastery_by_the_formula():
         explanation_style="visual step-by-step",
     )
     install_stubs("Binary Search")
+    captured["stub_assessment"] = fake_assessment([
+        fake_question("Why must the array be sorted?", target=SORTEDNESS),
+        fake_question("What does the midpoint tell you?", type="reasoning"),
+    ])
     session = orchestrator.build_learning_session("L001", "Explain binary search")
 
     captured["stub_result"] = fake_result(0.90, "mastered")
     captured["stub_decision"] = fake_decision(
         action="increase_difficulty", difficulty="intermediate"
     )
-    probing = AssessmentQuestion(
-        question="Why must the array be sorted?",
-        type="conceptual", difficulty="beginner",
-        misconception_target=SORTEDNESS,
-    )
-    outcome = orchestrator.process_learner_answer(
-        "L001", session.concept, session.plan, session.visual_explanation,
-        probing, "Because otherwise a half cannot be ruled out.",
-    )
+    outcome = respond("L001", session)
 
     progress = outcome.learner.concept_progress["binary_search"]
     assert progress.attempts == 2
@@ -2215,7 +2328,7 @@ def test_learner_model_remains_the_authority_on_state():
         fake_result(0.90, "mastered"),
         fake_decision(action="increase_difficulty", difficulty="intermediate"),
         explanation_style="visual step-by-step",
-        checked_misconception=SORTEDNESS,
+        checked_misconceptions=[SORTEDNESS],
     )
     progress = learner_model.get_or_create_learner(
         "L001"
@@ -2236,10 +2349,7 @@ def test_respond_flow_feeds_each_stage_the_right_evidence():
     captured["stub_result"] = fake_result(0.90, "mastered")
     captured["stub_decision"] = fake_decision(action="increase_difficulty",
                                               difficulty="intermediate")
-    outcome = orchestrator.process_learner_answer(
-        "L001", session.concept, session.plan, session.visual_explanation,
-        session.assessment.questions[0], "a strong answer",
-    )
+    outcome = respond("L001", session)
 
     # the adaptation agent saw the current result...
     assert captured["adapt_result"].score == 0.90
@@ -2266,10 +2376,7 @@ def test_first_attempt_gives_adaptation_no_history_block():
     captured["stub_result"] = fake_result(0.3, "struggling")
     captured["stub_decision"] = fake_decision(action="re_explain")
 
-    orchestrator.process_learner_answer(
-        "L001", session.concept, session.plan, session.visual_explanation,
-        session.assessment.questions[0], "a weak answer",
-    )
+    respond("L001", session)
     assert captured["adapt_concept_context"] is None
 
 
@@ -2283,10 +2390,7 @@ def test_re_explanation_receives_the_adaptation_direction():
     captured["stub_decision"] = fake_decision(
         action="re_explain", style="contrast-driven"
     )
-    outcome = orchestrator.process_learner_answer(
-        "L001", session.concept, session.plan, session.visual_explanation,
-        session.assessment.questions[0], "a weak answer",
-    )
+    outcome = respond("L001", session)
 
     assert outcome.next_visual_explanation is not None
     assert captured["visual_style"] == "contrast-driven", (
@@ -2354,19 +2458,50 @@ def rejects(result, expected_fragment):
         raise AssertionError(f"expected rejection: {expected_fragment}")
 
 
-def graded_by_agent(result):
-    """Run the real evaluate_answer with a stubbed model response."""
+def graded_by_agent(judgement, review=None):
+    """Run the real evaluate_assessment with a stubbed model response.
+
+    The agent now assembles the result itself — score from the marked
+    review, the rest from the model — so this takes the two halves
+    separately rather than one ready-made result.
+    """
     def _stub(prompt, schema, system_instruction=None):
-        return result
+        return judgement
 
     original = assessment_agent.generate_structured
     assessment_agent.generate_structured = _stub
     try:
-        return assessment_agent.evaluate_answer(
-            fake_concept("Binary Search"), fake_question(), "an answer"
+        return assessment_agent.evaluate_assessment(
+            fake_concept("Binary Search"), review or plain_review()
         )
     finally:
         assessment_agent.generate_structured = original
+
+
+def review_scoring(correct, total):
+    """A marked review with exactly `correct` of `total` questions right.
+
+    Score is no longer a number a grader picks, so a test that wants a
+    particular score has to produce a set of answers that earns it.
+    """
+    assessment = fake_assessment(
+        [fake_question(f"Question {n}?") for n in range(1, total + 1)]
+    )
+    return grade_submission(
+        assessment,
+        AssessmentSubmission(
+            assessment_id="t",
+            answers=[
+                SubmittedAnswer(
+                    number=number,
+                    # "A" is the key on every stub question, so anything
+                    # else is wrong.
+                    selected_option_id="A" if number <= correct else "B",
+                )
+                for number in range(1, total + 1)
+            ],
+        ),
+    )
 
 
 def test_score_at_the_lower_bound_is_valid():
@@ -2502,16 +2637,32 @@ def test_current_answer_misconceptions_stay_separate_from_history():
 
 
 def test_valid_result_passes_through_the_agent_unchanged():
-    """Test 12."""
-    original = graded(score=0.72, understanding="partial",
-                      misconceptions=[SORTEDNESS], feedback="Close.")
-    returned = graded_by_agent(original)
+    """Test 12 — the grader's judgement is carried, not rewritten."""
+    judgement = AssessmentJudgement(
+        understanding="partial", misconceptions=[SORTEDNESS],
+        feedback="Close.",
+    )
+    returned = graded_by_agent(judgement, review=review_scoring(3, 4))
 
-    assert returned is original
-    assert returned.score == 0.72
     assert returned.understanding == "partial"
     assert returned.misconceptions == [SORTEDNESS]
     assert returned.feedback == "Close."
+    # and the score is the marking, not anything the model said
+    assert returned.score == 0.75
+
+
+def test_the_grader_cannot_set_the_score():
+    """Score is arithmetic over the marking, so the model has no say in it."""
+    judgement = AssessmentJudgement(
+        understanding="mastered", misconceptions=[], feedback="Excellent.",
+    )
+    for correct, total, expected in [(0, 5, 0.0), (4, 5, 0.8), (5, 5, 1.0)]:
+        returned = graded_by_agent(
+            judgement, review=review_scoring(correct, total)
+        )
+        assert returned.score == expected, (correct, total, returned.score)
+        # understanding is still the grader's, however the marking went
+        assert returned.understanding == "mastered"
 
 
 def test_an_invalid_grade_never_reaches_adaptation():
@@ -2522,7 +2673,7 @@ def test_an_invalid_grade_never_reaches_adaptation():
 
     reached = {"adaptation": False, "update": False}
 
-    def _bad_evaluate(concept, question, answer):
+    def _bad_evaluate(concept, review):
         # the real validator, on a grade that breaks the contract
         return assessment_agent.validate_assessment_result(
             graded(score=1.4, understanding="mastered")
@@ -2532,15 +2683,12 @@ def test_an_invalid_grade_never_reaches_adaptation():
         reached["adaptation"] = True
         return fake_decision()
 
-    orchestrator.evaluate_answer = _bad_evaluate
+    orchestrator.evaluate_assessment = _bad_evaluate
     orchestrator.decide_adaptation = _watch_adapt
 
     before = learner_model.get_or_create_learner("L001").model_copy(deep=True)
     try:
-        orchestrator.process_learner_answer(
-            "L001", session.concept, session.plan, session.visual_explanation,
-            session.assessment.questions[0], "an answer",
-        )
+        respond("L001", session)
     except AssessmentResultInvalid:
         pass
     else:
@@ -2593,10 +2741,7 @@ def test_respond_flow_still_works_with_a_valid_grade():
                                      feedback="Well reasoned.")
     captured["stub_decision"] = fake_decision(action="increase_difficulty",
                                               difficulty="intermediate")
-    outcome = orchestrator.process_learner_answer(
-        "L001", session.concept, session.plan, session.visual_explanation,
-        session.assessment.questions[0], "a strong answer",
-    )
+    outcome = respond("L001", session)
 
     assert outcome.result.score == 0.85
     assert outcome.decision.action == "increase_difficulty"
@@ -2605,29 +2750,34 @@ def test_respond_flow_still_works_with_a_valid_grade():
 
 
 def test_grading_prompt_states_the_contract():
-    """§3 — the coherence rules the validator deliberately does not enforce."""
+    """§3 — the reading rules the validator deliberately does not enforce."""
     sent = {}
 
     def _capture(prompt, schema, system_instruction=None):
         sent["system_instruction"] = system_instruction
-        return graded()
+        return AssessmentJudgement(
+            understanding="partial", misconceptions=[], feedback="ok"
+        )
 
     original = assessment_agent.generate_structured
     assessment_agent.generate_structured = _capture
     try:
-        assessment_agent.evaluate_answer(
-            fake_concept("Binary Search"), fake_question(), "an answer"
+        assessment_agent.evaluate_assessment(
+            fake_concept("Binary Search"), plain_review()
         )
     finally:
         assessment_agent.generate_structured = original
 
     instruction = sent["system_instruction"]
-    assert "Every field describes THIS answer" in instruction
-    assert "do not pick one and then invent the other independently" in instruction
-    assert "between 0.0 and 1.0" in instruction
-    assert "only if this answer actually revealed it" in instruction
-    assert "not evidence of what they just wrote" in instruction
-    assert "never blank" in instruction
+    # which questions went wrong, not just how many
+    assert "WHICH questions went wrong matters more than how many" in instruction
+    # misconceptions must come from the evidence, not from a stereotype
+    assert "not on what a learner at this level" in instruction
+    # understanding is judged, not derived from the proportion
+    assert "rather than from the proportion alone" in instruction
+    assert "Never blank" in instruction
+    # the marking is not the grader's to revisit
+    assert "not yours to revisit" in instruction
 
 
 # --------------------------------------------------------------------------
@@ -2643,10 +2793,7 @@ def respond_with(decision, result=None, learner_id="L001",
                                                     [SORTEDNESS_LONG])
     captured["stub_decision"] = decision
     captured["visual_calls"] = 0
-    outcome = orchestrator.process_learner_answer(
-        learner_id, session.concept, session.plan, session.visual_explanation,
-        session.assessment.questions[0], answer,
-    )
+    outcome = respond(learner_id, session)
     return session, outcome
 
 
@@ -3057,10 +3204,7 @@ def test_planning_step_mutates_no_learner_state():
     captured["stub_result"] = STRONG
     captured["stub_decision"] = harder()
 
-    outcome = orchestrator.process_learner_answer(
-        "L001", session.concept, session.plan, session.visual_explanation,
-        session.assessment.questions[0], "a strong answer",
-    )
+    outcome = respond("L001", session)
 
     after = learner_model.get_or_create_learner("L001")
     assert recorded["during"] == after, (
@@ -3095,18 +3239,15 @@ def test_misconception_lifecycle_unchanged_by_replanning():
     reset()
     answer_attempt(demonstrated=[SORTEDNESS], score=0.3)
     install_stubs("Binary Search")
+    captured["stub_assessment"] = fake_assessment([
+        fake_question("Why sorted?", target=SORTEDNESS),
+        fake_question("What is the midpoint for?", type="reasoning"),
+    ])
     session = orchestrator.build_learning_session("L001", "Explain it")
     captured["stub_result"] = fake_result(0.9, "mastered")
     captured["stub_decision"] = harder()
 
-    probing = AssessmentQuestion(
-        question="Why sorted?", type="conceptual", difficulty="beginner",
-        misconception_target=SORTEDNESS,
-    )
-    outcome = orchestrator.process_learner_answer(
-        "L001", session.concept, session.plan, session.visual_explanation,
-        probing, "a good answer",
-    )
+    outcome = respond("L001", session)
     records = outcome.learner.concept_progress["binary_search"].misconceptions
     assert len(records) == 1
     assert records[0].status == "resolved"
