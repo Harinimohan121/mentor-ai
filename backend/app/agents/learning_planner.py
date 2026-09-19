@@ -157,10 +157,40 @@ def _how_to_use_the_evidence(concept_context: ConceptLearningContext) -> str:
     return guidance
 
 
+def _raise_difficulty_block(difficulty: str) -> str:
+    """Tell the planner the Adaptation Agent asked for a harder lesson.
+
+    A direction, not a replacement for the evidence above it: the
+    decision says which way to move, the learner's record still says how
+    to get there. Stated explicitly because the evidence alone can read
+    as an argument for consolidation — a blended mastery of 0.7 sits in
+    the band that asks for guided practice, even when the answer that
+    produced it was strong enough to earn a step up.
+    """
+    return (
+        "\n\nADAPTATION DIRECTION — raise the difficulty"
+        "\nThe Adaptation Agent judged, from the answer this learner just "
+        "gave, that they have demonstrated enough understanding at the "
+        "previous level to be challenged further. Plan the next lesson on "
+        f"the SAME concept at this level: {difficulty}."
+        "\n- They have already shown they can do this at the earlier "
+        "level. Do not fall back to remedial teaching or rebuild from the "
+        "basics unless the evidence above genuinely shows a gap."
+        "\n- Do not restate the previous plan in harder words. The steps "
+        "themselves should ask more of the learner — application, edge "
+        "cases, reasoning they supply rather than read."
+        "\n- Keep the concept the same. This is a harder treatment of it, "
+        "not a different topic."
+        "\n- The evidence above still applies. Use what is known about how "
+        "this learner learns when choosing how to raise the demand."
+    )
+
+
 def create_learning_plan(
     concept: ConceptAnalysis,
     learner_context: LearnerContext | None = None,
     concept_context: ConceptLearningContext | None = None,
+    raise_difficulty_to: str | None = None,
 ) -> LearningPlan:
     """Ask Gemini to turn a ConceptAnalysis into an ordered teaching plan.
 
@@ -178,6 +208,10 @@ def create_learning_plan(
     prompt says so explicitly, because a learner may well have overcome a
     misconception since, and a previously high score does not license
     skipping foundations.
+
+    `raise_difficulty_to` carries an AdaptationDecision that asked for a
+    greater challenge. It sets the direction; the contexts above still
+    decide how to get there. Omitted, planning is unchanged.
     """
     if concept_context is not None:
         concept_context.ensure_is_about(concept.concept_id)
@@ -193,6 +227,9 @@ def create_learning_plan(
     if concept_context is not None:
         prompt += _concept_history_block(concept_context)
         prompt += _how_to_use_the_evidence(concept_context)
+
+    if raise_difficulty_to is not None:
+        prompt += _raise_difficulty_block(raise_difficulty_to)
 
     return generate_structured(
         prompt=prompt,

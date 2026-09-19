@@ -6,8 +6,8 @@ Two phases, because adapting requires something to adapt to:
                               (the learner has not answered anything yet;
                               their general context personalizes the plan)
 
-  process_learner_answer()    Evaluate -> Adapt -> (re-explain if asked)
-                              -> record against the learner model
+  process_learner_answer()    Evaluate -> Adapt -> record against the
+                              learner model -> carry out the decision
                               (runs once the learner submits an answer)
 
 Only the respond phase touches the learner model: asking to be taught
@@ -120,28 +120,12 @@ def process_learner_answer(
         concept_context=prior_context,
     )
 
-    # Carry out the decision rather than re-deciding it. Two actions ask
-    # for new teaching on the same concept and get it, each framed by
-    # what the decision actually meant:
-    #
-    #   re_explain          teach it again differently
-    #   increase_difficulty teach it harder
-    #   move_to_next        no next concept exists to teach yet
-    #   reassess            asks for another question, not another lesson
-    #
-    # The style, target and difficulty come from the decision untouched —
-    # the orchestrator supplies no educational judgement of its own.
-    next_visual_explanation = None
-    if decision.action in ("re_explain", "increase_difficulty"):
-        next_visual_explanation = create_visual_explanation(
-            concept,
-            plan,
-            explanation_style=decision.new_explanation_style,
-            target_misconception=decision.target_misconception,
-            difficulty=decision.difficulty,
-            adaptation_action=decision.action,
-        )
-
+    # Record the evidence before building anything from it. This attempt
+    # is part of what the next lesson should be planned against: without
+    # it, a re-plan would read the learner's mastery and open
+    # misconceptions as they stood BEFORE the answer that triggered the
+    # decision, and be told to raise the difficulty of someone whose
+    # record still says they are struggling.
     learner = update_learner_from_result(
         learner_id=learner_id,
         concept=concept,
@@ -150,6 +134,49 @@ def process_learner_answer(
         explanation_style=plan.explanation_style,
         checked_misconception=question.misconception_target,
     )
+
+    # Carry out the decision rather than re-deciding it:
+    #
+    #   re_explain          teach it again differently, same plan
+    #   increase_difficulty re-plan harder, then teach the new plan
+    #   move_to_next        no next concept exists to teach yet
+    #   reassess            asks for another question, not another lesson
+    #
+    # Everything passed on comes from the decision untouched — the
+    # orchestrator supplies no educational judgement of its own.
+    next_visual_explanation = None
+
+    if decision.action == "increase_difficulty":
+        # A harder lesson needs a harder plan. Reusing the original one
+        # with a raised difficulty string would leave the Visual
+        # Explanation Agent implementing steps written for the easier
+        # treatment, so the Planner — which owns how a concept is taught
+        # — is asked again, with the direction the decision set and the
+        # learner's evidence as it now stands.
+        harder_plan = create_learning_plan(
+            concept,
+            learner_context=build_learner_context(learner_id),
+            concept_context=build_concept_context(
+                learner_id, concept.concept_id
+            ),
+            raise_difficulty_to=decision.difficulty,
+        )
+        next_visual_explanation = create_visual_explanation(
+            concept,
+            harder_plan,
+            difficulty=decision.difficulty,
+            adaptation_action=decision.action,
+        )
+
+    elif decision.action == "re_explain":
+        next_visual_explanation = create_visual_explanation(
+            concept,
+            plan,
+            explanation_style=decision.new_explanation_style,
+            target_misconception=decision.target_misconception,
+            difficulty=decision.difficulty,
+            adaptation_action=decision.action,
+        )
 
     return AdaptationOutcome(
         result=result,

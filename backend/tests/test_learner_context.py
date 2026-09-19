@@ -117,11 +117,21 @@ def install_stubs(concept_name="Heap"):
         captured["prompt"] = prompt
         return fake_concept(concept_name)
 
-    def _plan(concept, learner_context=None, concept_context=None):
+    def _plan(concept, learner_context=None, concept_context=None,
+              raise_difficulty_to=None):
         captured["plan_concept"] = concept
         captured["plan_context"] = learner_context
         captured["plan_concept_context"] = concept_context
-        return fake_plan()
+        captured["plan_raise_to"] = raise_difficulty_to
+        calls = captured.get("plan_calls", 0) + 1
+        captured["plan_calls"] = calls
+        # Every call after the first is a re-plan, given a distinguishable
+        # style so a reused original plan cannot pass as a new one.
+        built = fake_plan() if calls == 1 else fake_plan(
+            style=f"replanned-{calls}"
+        )
+        captured.setdefault("plans_built", []).append(built)
+        return built
 
     def _visual(concept, plan, explanation_style=None,
                 target_misconception=None, difficulty=None,
@@ -2884,6 +2894,278 @@ def test_the_two_teaching_actions_are_framed_differently():
     assert "did not grasp it" not in harder
     assert "already shown they understand" in harder
     assert "already shown they understand" not in re_explain
+
+
+# --------------------------------------------------------------------------
+# increase_difficulty re-plans before re-teaching
+# --------------------------------------------------------------------------
+
+def harder(difficulty="intermediate"):
+    return fake_decision(action="increase_difficulty", difficulty=difficulty)
+
+
+STRONG = fake_result(0.95, "mastered")
+
+
+def test_increase_difficulty_asks_the_planner_for_a_new_plan():
+    """Test 1."""
+    reset()
+    respond_with(harder(), result=STRONG)
+    # one plan for the original lesson, one for the harder re-teach
+    assert captured["plan_calls"] == 2
+    assert captured["plan_raise_to"] == "intermediate"
+
+
+def test_re_explain_does_not_re_plan():
+    """Test 2 — the re-explanation path is untouched."""
+    reset()
+    respond_with(fake_decision(action="re_explain", style="contrast-driven"))
+    assert captured["plan_calls"] == 1, "re_explain must reuse the plan"
+    assert captured["plan_raise_to"] is None
+    assert captured["visual_style"] == "contrast-driven"
+    assert captured["visual_action"] == "re_explain"
+
+
+def test_move_to_next_neither_plans_nor_teaches():
+    """Test 3."""
+    reset()
+    _, outcome = respond_with(fake_decision(action="move_to_next"),
+                              result=STRONG)
+    assert captured["plan_calls"] == 1
+    assert captured["visual_calls"] == 0
+    assert outcome.next_visual_explanation is None
+
+
+def test_reassess_neither_plans_nor_teaches():
+    """Test 4."""
+    reset()
+    _, outcome = respond_with(fake_decision(action="reassess"),
+                              result=fake_result(0.5, "partial"))
+    assert captured["plan_calls"] == 1
+    assert captured["visual_calls"] == 0
+    assert outcome.next_visual_explanation is None
+
+
+def test_replan_receives_the_same_concept():
+    """Test 5 and 11."""
+    reset()
+    session, _ = respond_with(harder(), result=STRONG)
+    assert captured["plan_concept"].concept_id == session.concept.concept_id
+    assert captured["plan_concept"].concept == "Binary Search"
+    assert captured["visual_concept"].concept_id == session.concept.concept_id
+
+
+def test_replan_receives_the_learner_wide_context():
+    """Test 6."""
+    reset()
+    answer_attempt(concept="Heap", demonstrated=[], score=0.9,
+                   understanding="mastered")
+    respond_with(harder(), result=STRONG)
+
+    learner_ctx = captured["plan_context"]
+    assert learner_ctx is not None
+    assert learner_ctx.has_prior_experience() is True
+    assert "Heap" in learner_ctx.concepts_studied
+
+
+def test_replan_receives_the_concept_specific_history():
+    """Test 7 — including the attempt that triggered the decision."""
+    reset()
+    answer_attempt(demonstrated=[SORTEDNESS], score=0.40)
+    respond_with(harder(), result=STRONG)
+
+    concept_ctx = captured["plan_concept_context"]
+    assert concept_ctx is not None
+    assert concept_ctx.concept_id == "binary_search"
+    assert concept_ctx.previous_attempts == 2, (
+        "the answer just given must be part of the evidence re-planned from"
+    )
+    assert concept_ctx.previous_mastery_score == 0.73  # 0.6*0.95 + 0.4*0.4
+    assert concept_ctx.previous_understanding == "mastered"
+
+
+def test_replan_is_not_given_stale_pre_answer_evidence():
+    """The reason the update moved ahead of the re-plan.
+
+    Planning from pre-answer state would hand the Planner a record
+    saying the learner is struggling alongside an instruction to make
+    the lesson harder.
+    """
+    reset()
+    answer_attempt(demonstrated=[SORTEDNESS], score=0.20)
+    before = learner_model.build_concept_context("L001", "binary_search")
+    assert before.previous_mastery_score == 0.20
+    assert before.active_misconceptions == [SORTEDNESS]
+
+    respond_with(
+        harder(),
+        result=fake_result(0.95, "mastered"),
+        answer="a strong answer",
+    )
+
+    concept_ctx = captured["plan_concept_context"]
+    assert concept_ctx.previous_mastery_score != 0.20, "stale mastery"
+    assert concept_ctx.previous_mastery_score == 0.65  # 0.6*0.95 + 0.4*0.2
+    assert concept_ctx.previous_attempts == 2
+
+
+def test_requested_difficulty_reaches_the_planner():
+    """Test 8."""
+    reset()
+    for level in ("intermediate", "advanced"):
+        reset()
+        respond_with(harder(level), result=STRONG)
+        assert captured["plan_raise_to"] == level
+
+
+def test_the_new_plan_is_what_reaches_the_visual_agent():
+    """Tests 9, 10 and 12."""
+    reset()
+    session, outcome = respond_with(harder(), result=STRONG)
+
+    original = session.plan
+    replanned = captured["plans_built"][-1]
+    delivered = captured["visual_plan"]
+
+    assert delivered is replanned, "the visual agent got the new plan"
+    assert delivered is not original, "the original plan was reused"
+    assert delivered.explanation_style == "replanned-2"
+    assert original.explanation_style == "diagram-driven"
+    assert outcome.next_visual_explanation is not None
+    assert captured["visual_action"] == "increase_difficulty"
+    assert captured["visual_difficulty"] == "intermediate"
+
+
+def test_planning_step_mutates_no_learner_state():
+    """Test 13 — the re-plan reads; only the update writes, and only once."""
+    reset()
+    answer_attempt(demonstrated=[SORTEDNESS], score=0.40)
+
+    recorded = {}
+
+    def _watch_plan(concept, learner_context=None, concept_context=None,
+                    raise_difficulty_to=None):
+        # snapshot the learner exactly as the planner sees them
+        recorded["during"] = learner_model.get_or_create_learner(
+            "L001"
+        ).model_copy(deep=True)
+        return fake_plan(style="replanned")
+
+    install_stubs("Binary Search")
+    session = orchestrator.build_learning_session("L001", "Explain it")
+    orchestrator.create_learning_plan = _watch_plan
+    captured["stub_result"] = STRONG
+    captured["stub_decision"] = harder()
+
+    outcome = orchestrator.process_learner_answer(
+        "L001", session.concept, session.plan, session.visual_explanation,
+        session.assessment.questions[0], "a strong answer",
+    )
+
+    after = learner_model.get_or_create_learner("L001")
+    assert recorded["during"] == after, (
+        "planning must not change learner state"
+    )
+    progress = outcome.learner.concept_progress["binary_search"]
+    assert progress.attempts == 2, "exactly one update for one answer"
+    assert len(outcome.learner.learning_history) == 2
+
+
+def test_recorded_action_is_still_increase_difficulty():
+    """Test 14."""
+    reset()
+    _, outcome = respond_with(harder(), result=STRONG)
+    assert outcome.learner.learning_history[-1].adaptation_action == \
+        "increase_difficulty"
+    assert outcome.decision.action == "increase_difficulty"
+
+
+def test_mastery_formula_unchanged_by_replanning():
+    """Test 15."""
+    reset()
+    answer_attempt(score=0.40)
+    _, outcome = respond_with(harder(), result=fake_result(0.90, "mastered"))
+    progress = outcome.learner.concept_progress["binary_search"]
+    assert progress.mastery_score == 0.7
+    assert progress.attempts == 2
+
+
+def test_misconception_lifecycle_unchanged_by_replanning():
+    """Test 16."""
+    reset()
+    answer_attempt(demonstrated=[SORTEDNESS], score=0.3)
+    install_stubs("Binary Search")
+    session = orchestrator.build_learning_session("L001", "Explain it")
+    captured["stub_result"] = fake_result(0.9, "mastered")
+    captured["stub_decision"] = harder()
+
+    probing = AssessmentQuestion(
+        question="Why sorted?", type="conceptual", difficulty="beginner",
+        misconception_target=SORTEDNESS,
+    )
+    outcome = orchestrator.process_learner_answer(
+        "L001", session.concept, session.plan, session.visual_explanation,
+        probing, "a good answer",
+    )
+    records = outcome.learner.concept_progress["binary_search"].misconceptions
+    assert len(records) == 1
+    assert records[0].status == "resolved"
+    assert records[0].last_checked_attempt == 2
+
+
+def test_re_explain_adaptation_fields_still_pass_through():
+    """Test 17."""
+    reset()
+    decision = AdaptationDecision(
+        action="re_explain", reason="r",
+        target_misconception=SORTEDNESS_LONG,
+        new_explanation_style="analogy-driven", difficulty="beginner",
+    )
+    _, outcome = respond_with(decision)
+    assert captured["visual_target"] == SORTEDNESS_LONG
+    assert captured["visual_style"] == "analogy-driven"
+    assert captured["visual_difficulty"] == "beginner"
+    assert outcome.next_visual_explanation is not None
+
+
+def test_respond_flow_intact_for_the_harder_branch():
+    """Test 18."""
+    reset()
+    _, outcome = respond_with(harder(), result=STRONG)
+    assert outcome.result.score == 0.95
+    assert outcome.decision.action == "increase_difficulty"
+    assert outcome.next_visual_explanation is not None
+    assert outcome.learner.concept_progress["binary_search"].attempts == 1
+    assert outcome.learner.current_level == "intermediate"
+
+
+def test_planner_prompt_states_the_raise_difficulty_direction():
+    """§4 — the direction is labelled and distinguished from normal planning."""
+    plain = planner_prompt(concept_context=concept_history(mastery=0.7))
+    raised = planner_prompt(concept_context=concept_history(mastery=0.7),
+                            raise_difficulty_to="advanced")
+
+    assert "ADAPTATION DIRECTION" not in plain
+    assert raised != plain
+
+    assert "ADAPTATION DIRECTION — raise the difficulty" in raised
+    assert "SAME concept at this level: advanced" in raised
+    assert "already shown they can do this at the earlier level" in raised
+    assert "Do not fall back to remedial teaching" in raised
+    assert "Do not restate the previous plan in harder words" in raised
+    assert "evidence above still applies" in raised
+
+    # the learner's evidence is still there alongside the direction
+    assert "CONCEPT-SPECIFIC HISTORICAL CONTEXT" in raised
+    assert "0.7" in raised
+
+
+def test_raise_difficulty_direction_is_absent_without_the_decision():
+    """Normal planning must be untouched."""
+    assert "ADAPTATION DIRECTION" not in planner_prompt()
+    assert "ADAPTATION DIRECTION" not in planner_prompt(
+        learner_context=experienced_learner_context()
+    )
 
 
 if __name__ == "__main__":
