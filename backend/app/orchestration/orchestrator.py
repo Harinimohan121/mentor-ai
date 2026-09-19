@@ -102,9 +102,23 @@ def process_learner_answer(
     carrying the style and misconception the decision asked for — so the
     agent that makes explanations still makes this one. The learner model
     then records the evidence; no agent knows learners exist.
+
+    The grade drives the decision, and both drive the update. The
+    assessment result is what the learner just demonstrated, the
+    adaptation decision is what to do about it, and the learner model
+    turns the same result into mastery and misconception state on its
+    own terms — the decision never writes that state.
     """
+    # Read before writing: this is the learner's state as it stood BEFORE
+    # the answer, which is what makes it background the new evidence can
+    # outrank rather than a restatement of it.
+    prior_context = build_concept_context(learner_id, concept.concept_id)
+
     result = evaluate_answer(concept, question, answer)
-    decision = decide_adaptation(concept, plan, visual_explanation, result)
+    decision = decide_adaptation(
+        concept, plan, visual_explanation, result,
+        concept_context=prior_context,
+    )
 
     next_visual_explanation = None
     if decision.action == "re_explain":

@@ -134,7 +134,9 @@ def install_stubs(concept_name="Heap"):
     def _evaluate(concept, question, answer):
         return captured.get("stub_result", fake_result())
 
-    def _adapt(concept, plan, visual, result):
+    def _adapt(concept, plan, visual, result, concept_context=None):
+        captured["adapt_result"] = result
+        captured["adapt_concept_context"] = concept_context
         return captured.get("stub_decision", fake_decision())
 
     orchestrator.analyze_concept = _analyze
@@ -1963,6 +1965,337 @@ def test_visual_validity_rules_are_stated():
     assert "still a valid candidate" in prompt
     assert "only for an element the example actually locates" in prompt
     assert "non-empty explanation" in prompt
+
+
+# --------------------------------------------------------------------------
+# the AssessmentResult drives the adaptation decision
+# --------------------------------------------------------------------------
+
+def adaptation_prompt(result, concept_context=None, plan=None, concept="Binary Search"):
+    """Capture the prompt the adaptation agent would send, without sending it."""
+    sent = {}
+
+    def _capture(prompt, schema, system_instruction=None):
+        sent["prompt"] = prompt
+        return fake_decision(action="reassess")
+
+    original = adaptation_agent.generate_structured
+    adaptation_agent.generate_structured = _capture
+    try:
+        adaptation_agent.decide_adaptation(
+            fake_concept(concept), plan or fake_plan(), fake_visual(), result,
+            concept_context=concept_context,
+        )
+    finally:
+        adaptation_agent.generate_structured = original
+    return sent["prompt"]
+
+
+def decide_with(result, decision, concept_context=None):
+    """Run the real decide_adaptation with a stubbed model response."""
+    def _stub(prompt, schema, system_instruction=None):
+        return decision
+
+    original = adaptation_agent.generate_structured
+    adaptation_agent.generate_structured = _stub
+    try:
+        return adaptation_agent.decide_adaptation(
+            fake_concept("Binary Search"), fake_plan(), fake_visual(), result,
+            concept_context=concept_context,
+        )
+    finally:
+        adaptation_agent.generate_structured = original
+
+
+STRUGGLED = fake_result(0.25, "struggling", [SORTEDNESS_LONG])
+MASTERED = fake_result(0.92, "mastered")
+PARTIAL = fake_result(0.55, "partial")
+
+
+def test_struggling_result_drives_supportive_adaptation_guidance():
+    """Test 1."""
+    prompt = adaptation_prompt(STRUGGLED)
+
+    assert "ASSESSMENT RESULT" in prompt
+    assert "Score on this answer: 0.25" in prompt
+    assert "How this answer was graded: struggling" in prompt
+    assert SORTEDNESS_LONG in prompt
+
+    assert "generally re_explain" in prompt
+    assert "Do not advance them and do not raise the difficulty" in prompt
+
+
+def test_mastered_result_supports_progression():
+    """Test 2."""
+    prompt = adaptation_prompt(MASTERED)
+
+    assert "How this answer was graded: mastered" in prompt
+    assert "Misconceptions this answer revealed: none" in prompt
+    assert "do not repeat what they have just shown they can do" in prompt
+    assert "Move them on or raise the challenge" in prompt
+
+
+def test_partial_result_is_not_framed_as_mastery():
+    """Test 3."""
+    prompt = adaptation_prompt(PARTIAL)
+
+    assert "How this answer was graded: partial" in prompt
+    assert "Do not restart from zero" in prompt
+    assert "they demonstrated some understanding" in prompt
+    assert "Score on this answer: 0.55" in prompt
+
+
+def test_current_result_is_stated_to_outrank_historical_mastery():
+    """Test 4 — a weak answer after a strong history."""
+    history = concept_history(mastery=0.90, attempts=2,
+                              understanding="mastered", active=[])
+    prompt = adaptation_prompt(STRUGGLED, concept_context=history)
+
+    assert "LEARNER-MODEL HISTORY" in prompt
+    assert "Accumulated mastery estimate before this answer: 0.9" in prompt
+    assert "Background only" in prompt
+    assert "the assessment result is what happened now and takes precedence" \
+        in prompt
+
+    # the current evidence is presented first and as primary
+    assert prompt.index("ASSESSMENT RESULT") < prompt.index(
+        "LEARNER-MODEL HISTORY"
+    )
+    assert "It is the primary basis for your decision" in prompt
+
+
+def test_strong_answer_after_weak_history_also_leads_with_the_answer():
+    """Test 4, the mirror case."""
+    history = concept_history(mastery=0.20, attempts=3,
+                              understanding="struggling",
+                              active=[SORTEDNESS_LONG])
+    prompt = adaptation_prompt(MASTERED, concept_context=history)
+
+    assert "How this answer was graded: mastered" in prompt
+    assert "Accumulated mastery estimate before this answer: 0.2" in prompt
+    assert prompt.index("ASSESSMENT RESULT") < prompt.index(
+        "LEARNER-MODEL HISTORY"
+    )
+
+
+def test_current_misconceptions_reach_the_adaptation_agent():
+    """Test 5."""
+    result = fake_result(0.3, "struggling",
+                         ["does not understand midpoint elimination"])
+    prompt = adaptation_prompt(result)
+
+    assert "Misconceptions this answer actually revealed" in prompt
+    assert "does not understand midpoint elimination" in prompt
+
+
+def test_historical_misconception_is_not_presented_as_current_evidence():
+    """Test 6 — the distinction that matters most."""
+    history = concept_history(active=[SORTEDNESS_LONG], mastery=0.3)
+    result = fake_result(0.9, "mastered")  # this answer revealed nothing
+    prompt = adaptation_prompt(result, concept_context=history)
+
+    assert "Misconceptions this answer revealed: none" in prompt
+    assert "Misconceptions left open by earlier attempts" in prompt
+    assert "These are prior records, NOT evidence from the current answer" \
+        in prompt
+    assert "do not treat an open record as though the learner has just " \
+        "demonstrated it again" in prompt
+
+
+def test_adaptation_agent_has_no_learner_state_dependency():
+    """Tests 7 and 8 — enforced by inspecting the module's imports."""
+    import ast
+    import pathlib
+
+    source = pathlib.Path(adaptation_agent.__file__).read_text(encoding="utf-8")
+    imported: set[str] = set()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module)
+        elif isinstance(node, ast.Import):
+            imported.update(alias.name for alias in node.names)
+
+    assert imported == {
+        "app.models.learner", "app.models.learning", "app.services.gemini"
+    }, imported
+    for banned in ("learner_model", "orchestrat", "assessment",
+                   "learning_planner", "visual_explanation"):
+        assert not any(banned in module for module in imported), banned
+
+    # and nothing in the module writes learner state
+    for writer in ("update_learner_from_result", "get_or_create_learner",
+                   "mastery_score =", "status ="):
+        assert writer not in source, writer
+
+
+def test_contradictory_advance_after_struggling_is_rejected():
+    """Test 9."""
+    for action in ("move_to_next", "increase_difficulty"):
+        try:
+            decide_with(STRUGGLED, fake_decision(action=action))
+        except ValueError as exc:
+            assert action in str(exc)
+            assert "struggling" in str(exc)
+        else:
+            raise AssertionError(f"{action} after struggling must be rejected")
+
+
+def test_contradictory_reteaching_after_clean_mastery_is_rejected():
+    try:
+        decide_with(MASTERED, fake_decision(action="re_explain"))
+    except ValueError as exc:
+        assert "re_explain" in str(exc) and "mastered" in str(exc)
+    else:
+        raise AssertionError("re_explain after clean mastery must be rejected")
+
+
+def test_validation_stays_narrow_and_leaves_real_choices_alone():
+    """The agent keeps its judgement; only outright contradictions fail."""
+    assert decide_with(STRUGGLED, fake_decision(action="re_explain")).action \
+        == "re_explain"
+    assert decide_with(STRUGGLED, fake_decision(action="reassess")).action \
+        == "reassess"
+    for action in ("reassess", "re_explain", "increase_difficulty",
+                   "move_to_next"):
+        assert decide_with(PARTIAL, fake_decision(action=action)).action \
+            == action, action
+    # mastered but the answer still revealed something: re-teaching is allowed
+    flawed_mastery = fake_result(0.85, "mastered", ["a lingering slip"])
+    assert decide_with(flawed_mastery,
+                       fake_decision(action="re_explain")).action == "re_explain"
+
+
+def test_learner_model_remains_the_authority_on_state():
+    """Test 10 — the decision does not write mastery or misconceptions."""
+    reset()
+    answer_attempt(demonstrated=[SORTEDNESS], score=0.40)
+    before = learner_model.get_or_create_learner("L001").model_copy(deep=True)
+
+    # a decision alone changes nothing
+    decide_with(fake_result(0.90, "mastered"),
+                fake_decision(action="increase_difficulty"))
+    assert learner_model.get_or_create_learner("L001") == before
+
+    # the learner model applies the evidence on its own terms
+    update_learner_from_result(
+        "L001", fake_concept("Binary Search"),
+        fake_result(0.90, "mastered"),
+        fake_decision(action="increase_difficulty", difficulty="intermediate"),
+        explanation_style="visual step-by-step",
+        checked_misconception=SORTEDNESS,
+    )
+    progress = learner_model.get_or_create_learner(
+        "L001"
+    ).concept_progress["binary_search"]
+    assert progress.mastery_score == 0.7  # 0.6*0.9 + 0.4*0.4, unchanged formula
+    assert progress.attempts == 2
+    assert progress.misconceptions[0].status == "resolved"
+    assert len(learner_model.get_or_create_learner("L001").learning_history) == 2
+
+
+def test_respond_flow_feeds_each_stage_the_right_evidence():
+    """Test 11 — result reaches adaptation, prior state reaches it as history."""
+    reset()
+    answer_attempt(demonstrated=[SORTEDNESS], score=0.40)
+    install_stubs("Binary Search")
+    session = orchestrator.build_learning_session("L001", "Explain binary search")
+
+    captured["stub_result"] = fake_result(0.90, "mastered")
+    captured["stub_decision"] = fake_decision(action="increase_difficulty",
+                                              difficulty="intermediate")
+    outcome = orchestrator.process_learner_answer(
+        "L001", session.concept, session.plan, session.visual_explanation,
+        session.assessment.questions[0], "a strong answer",
+    )
+
+    # the adaptation agent saw the current result...
+    assert captured["adapt_result"].score == 0.90
+    assert captured["adapt_result"].understanding == "mastered"
+
+    # ...and the learner state as it stood BEFORE this answer
+    prior = captured["adapt_concept_context"]
+    assert prior is not None
+    assert prior.previous_attempts == 1
+    assert prior.previous_mastery_score == 0.40, (
+        "adaptation must see pre-answer state, not the post-update value"
+    )
+
+    # ...and the learner model then applied the same result
+    assert outcome.learner.concept_progress["binary_search"].mastery_score == 0.7
+    assert outcome.learner.concept_progress["binary_search"].attempts == 2
+
+
+def test_first_attempt_gives_adaptation_no_history_block():
+    """A concept never attempted supplies no prior context to adapt from."""
+    reset()
+    install_stubs("Binary Search")
+    session = orchestrator.build_learning_session("L001", "Explain binary search")
+    captured["stub_result"] = fake_result(0.3, "struggling")
+    captured["stub_decision"] = fake_decision(action="re_explain")
+
+    orchestrator.process_learner_answer(
+        "L001", session.concept, session.plan, session.visual_explanation,
+        session.assessment.questions[0], "a weak answer",
+    )
+    assert captured["adapt_concept_context"] is None
+
+
+def test_re_explanation_receives_the_adaptation_direction():
+    """Test 12 — the decision actually reaches the next explanation."""
+    reset()
+    install_stubs("Binary Search")
+    session = orchestrator.build_learning_session("L001", "Explain binary search")
+
+    captured["stub_result"] = fake_result(0.25, "struggling", [SORTEDNESS_LONG])
+    captured["stub_decision"] = fake_decision(
+        action="re_explain", style="contrast-driven"
+    )
+    outcome = orchestrator.process_learner_answer(
+        "L001", session.concept, session.plan, session.visual_explanation,
+        session.assessment.questions[0], "a weak answer",
+    )
+
+    assert outcome.next_visual_explanation is not None
+    assert captured["visual_style"] == "contrast-driven", (
+        "the decision's style must reach the visual agent"
+    )
+
+
+def test_adaptation_prompt_keeps_the_concept_id_boundary():
+    prompt = adaptation_prompt(STRUGGLED,
+                               concept_context=concept_history(mastery=0.3))
+    assert "Binary Search" in prompt
+    assert "binary_search" not in prompt
+    assert "concept_id" not in prompt
+
+
+def test_two_assessment_results_produce_different_adaptation_guidance():
+    """The differential test: current evidence must change the instructions."""
+    struggling_prompt = adaptation_prompt(STRUGGLED)
+    mastered_prompt = adaptation_prompt(MASTERED)
+
+    assert struggling_prompt != mastered_prompt
+
+    # the evidence differs
+    assert "0.25" in struggling_prompt and "0.25" not in mastered_prompt
+    assert "0.92" in mastered_prompt and "0.92" not in struggling_prompt
+    assert "graded: struggling" in struggling_prompt
+    assert "graded: mastered" in mastered_prompt
+    assert SORTEDNESS_LONG in struggling_prompt
+    assert SORTEDNESS_LONG not in mastered_prompt
+    assert "Misconceptions this answer revealed: none" in mastered_prompt
+    assert "Misconceptions this answer revealed: none" not in struggling_prompt
+
+    # and the two are held to different standards by the validator
+    try:
+        decide_with(STRUGGLED, fake_decision(action="move_to_next"))
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("advancing a struggling learner must be refused")
+    assert decide_with(MASTERED,
+                       fake_decision(action="move_to_next")).action \
+        == "move_to_next"
 
 
 if __name__ == "__main__":
