@@ -6,7 +6,8 @@ each agent module) means an agent can depend on another agent's output type
 without importing that agent's prompt/call logic.
 """
 
-from typing import Literal
+import math
+from typing import Literal, get_args
 
 from pydantic import BaseModel, Field, computed_field
 
@@ -150,25 +151,108 @@ class Assessment(BaseModel):
 
 
 class AssessmentResult(BaseModel):
-    """Stage 2 output of the Assessment Agent: judgement of one learner answer.
+    """Stage 2 output of the Assessment Agent: judgement of ONE learner answer.
 
-    The Adaptation Agent will branch on `understanding`, so it is a closed
+    Everything here describes the answer just given, and nothing else. It
+    is not a view of the learner's accumulated state: that is
+    ConceptProgress, which the learner model derives from results like
+    this one.
+
+    The four fields answer four different questions, and are not
+    interchangeable:
+
+      score          how well this answer demonstrated correctness
+      understanding  the grader's qualitative reading of the same answer
+      misconceptions what this answer actually revealed
+      feedback       what to tell the learner about this answer
+
+    The Adaptation Agent branches on `understanding`, so it is a closed
     set rather than free text.
     """
 
     score: float = Field(
-        description="0.0 = completely wrong, 1.0 = fully correct"
+        description=(
+            "How well this answer demonstrates correctness, from 0.0 "
+            "(completely wrong) to 1.0 (fully correct). Continuous "
+            "evidence about this answer alone."
+        )
     )
-    understanding: Literal["mastered", "partial", "struggling"]
+    understanding: Literal["mastered", "partial", "struggling"] = Field(
+        description=(
+            "Qualitative reading of the same answer. Deliberately not "
+            "computed from score: the project has no validated score "
+            "boundaries, so the grader judges this directly."
+        )
+    )
     misconceptions: list[str] = Field(
         description=(
-            "Specific misunderstandings this answer reveals; empty list if "
-            "the answer is sound"
+            "Specific misunderstandings THIS answer reveals; empty list if "
+            "the answer is sound. Never a restatement of misconceptions "
+            "already on record — those live in the learner model, and only "
+            "it decides whether they stay open or are cleared."
         )
     )
     feedback: str = Field(
-        description="One or two sentences addressed directly to the learner"
+        description=(
+            "One or two sentences addressed to the learner about this "
+            "answer. Not a decision about what to teach next."
+        )
     )
+
+
+class AssessmentResultInvalid(ValueError):
+    """An AssessmentResult violated its contract and must not be used."""
+
+
+def validate_assessment_result(result: AssessmentResult) -> AssessmentResult:
+    """Check a graded result is structurally safe before anything acts on it.
+
+    Structural invariants only. Notably absent: any rule tying `score` to
+    `understanding`. The project has established no validated mapping
+    between them, so rejecting 0.9-with-struggling would mean enforcing
+    an educational claim it cannot support. Their coherence is asked for
+    in the grading prompt, not imposed here.
+
+    Raises rather than repairing. A malformed grade means the grader
+    misbehaved, and quietly substituting a plausible value would feed
+    invented evidence into mastery and misconception state.
+
+    Returns the same object, so callers can wrap the call site.
+    """
+    if not math.isfinite(result.score):
+        raise AssessmentResultInvalid(
+            f"score must be a finite number, got {result.score!r}"
+        )
+    if not 0.0 <= result.score <= 1.0:
+        raise AssessmentResultInvalid(
+            f"score must be between 0.0 and 1.0, got {result.score!r}"
+        )
+
+    allowed = get_args(AssessmentResult.model_fields["understanding"].annotation)
+    if result.understanding not in allowed:
+        raise AssessmentResultInvalid(
+            f"understanding must be one of {allowed}, got "
+            f"{result.understanding!r}"
+        )
+
+    for index, misconception in enumerate(result.misconceptions):
+        if not isinstance(misconception, str):
+            raise AssessmentResultInvalid(
+                f"misconceptions[{index}] must be a string, got "
+                f"{type(misconception).__name__}"
+            )
+        if not misconception.strip():
+            # A blank entry is silently dropped by the learner model's
+            # deduplication, so accepting one discards part of the
+            # grader's output without anyone noticing.
+            raise AssessmentResultInvalid(
+                f"misconceptions[{index}] is blank; omit it instead"
+            )
+
+    if not result.feedback.strip():
+        raise AssessmentResultInvalid("feedback must not be empty")
+
+    return result
 
 
 class AdaptationDecision(BaseModel):

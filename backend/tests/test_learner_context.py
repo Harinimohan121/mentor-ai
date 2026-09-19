@@ -28,11 +28,13 @@ from app.models.learning import (
     Assessment,
     AssessmentQuestion,
     AssessmentResult,
+    AssessmentResultInvalid,
     ConceptAnalysis,
     LearningPlan,
     VisualElement,
     VisualExplanation,
     VisualStep,
+    validate_assessment_result,
 )
 from app.orchestration import orchestrator
 from app.services import learner_model
@@ -2296,6 +2298,305 @@ def test_two_assessment_results_produce_different_adaptation_guidance():
     assert decide_with(MASTERED,
                        fake_decision(action="move_to_next")).action \
         == "move_to_next"
+
+
+# --------------------------------------------------------------------------
+# the AssessmentResult contract
+# --------------------------------------------------------------------------
+
+def graded(score=0.5, understanding="partial", misconceptions=(),
+           feedback="You explained the halving step clearly."):
+    """Build a result directly, bypassing the grader."""
+    return AssessmentResult(
+        score=score, understanding=understanding,
+        misconceptions=list(misconceptions), feedback=feedback,
+    )
+
+
+def rejects(result, expected_fragment):
+    """Assert validation refuses this result, for the stated reason."""
+    try:
+        validate_assessment_result(result)
+    except AssessmentResultInvalid as exc:
+        assert expected_fragment in str(exc), (expected_fragment, str(exc))
+    else:
+        raise AssertionError(f"expected rejection: {expected_fragment}")
+
+
+def graded_by_agent(result):
+    """Run the real evaluate_answer with a stubbed model response."""
+    def _stub(prompt, schema, system_instruction=None):
+        return result
+
+    original = assessment_agent.generate_structured
+    assessment_agent.generate_structured = _stub
+    try:
+        return assessment_agent.evaluate_answer(
+            fake_concept("Binary Search"), fake_question(), "an answer"
+        )
+    finally:
+        assessment_agent.generate_structured = original
+
+
+def test_score_at_the_lower_bound_is_valid():
+    """Test 1."""
+    assert validate_assessment_result(graded(score=0.0)).score == 0.0
+
+
+def test_score_at_the_upper_bound_is_valid():
+    """Test 2."""
+    assert validate_assessment_result(graded(score=1.0)).score == 1.0
+
+
+def test_score_inside_the_range_is_valid():
+    """Test 3."""
+    for score in (0.01, 0.25, 0.5, 0.734, 0.99):
+        assert validate_assessment_result(graded(score=score)).score == score
+
+
+def test_score_below_zero_is_rejected():
+    """Test 4."""
+    rejects(graded(score=-0.01), "between 0.0 and 1.0")
+    rejects(graded(score=-5.0), "between 0.0 and 1.0")
+
+
+def test_score_above_one_is_rejected():
+    """Test 5."""
+    rejects(graded(score=1.01), "between 0.0 and 1.0")
+    rejects(graded(score=1.7), "between 0.0 and 1.0")
+
+
+def test_non_finite_scores_are_rejected():
+    """Test 6 — nan slips past a plain range check, so it is caught first."""
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        rejects(graded(score=bad), "finite number")
+
+    # nan is why the finiteness check exists: comparisons against it are
+    # all False, so a range test alone would let it through
+    nan = float("nan")
+    assert not (0.0 <= nan <= 1.0) and not (nan < 0.0)
+
+
+def test_invalid_understanding_is_rejected():
+    """Test 7 — Pydantic blocks it at construction; validation is the backstop."""
+    from pydantic import ValidationError
+    try:
+        AssessmentResult(score=0.5, understanding="brilliant",
+                         misconceptions=[], feedback="ok")
+    except ValidationError:
+        pass
+    else:
+        raise AssertionError("Literal must reject an unknown understanding")
+
+    # and if one is smuggled past construction, validation still refuses
+    smuggled = AssessmentResult.model_construct(
+        score=0.5, understanding="brilliant", misconceptions=[], feedback="ok"
+    )
+    rejects(smuggled, "understanding must be one of")
+
+
+def test_empty_feedback_is_rejected():
+    """Test 8."""
+    rejects(graded(feedback=""), "feedback must not be empty")
+
+
+def test_whitespace_only_feedback_is_rejected():
+    """Test 9."""
+    for blank in ("   ", "\n", "\t\t", " \n \t "):
+        rejects(graded(feedback=blank), "feedback must not be empty")
+
+
+def test_valid_misconceptions_are_preserved_exactly():
+    """Test 10 — validation reads, it does not rewrite."""
+    texts = [SORTEDNESS, "Confuses midpoint with median"]
+    result = validate_assessment_result(graded(misconceptions=texts))
+    assert result.misconceptions == texts
+    assert result.misconceptions is not texts or result.misconceptions == texts
+
+
+def test_blank_and_non_string_misconceptions_are_rejected():
+    rejects(graded(misconceptions=["  "]), "misconceptions[0] is blank")
+    rejects(graded(misconceptions=[SORTEDNESS, ""]), "misconceptions[1] is blank")
+
+    smuggled = AssessmentResult.model_construct(
+        score=0.5, understanding="partial", misconceptions=[42],
+        feedback="ok",
+    )
+    rejects(smuggled, "must be a string")
+
+
+def test_validation_does_not_impose_a_score_to_understanding_mapping():
+    """The explicitly-required test: no invented educational thresholds."""
+    surprising = [
+        (0.9, "struggling"),
+        (0.2, "mastered"),
+        (0.0, "mastered"),
+        (1.0, "struggling"),
+        (0.5, "mastered"),
+        (0.5, "struggling"),
+    ]
+    for score, understanding in surprising:
+        result = validate_assessment_result(
+            graded(score=score, understanding=understanding)
+        )
+        assert result.score == score
+        assert result.understanding == understanding
+
+    # nor is understanding derived from score anywhere in the model layer
+    import pathlib
+    source = pathlib.Path(
+        learner_model.__file__
+    ).read_text(encoding="utf-8")
+    for threshold in ("0.8", "0.4"):
+        assert f"score >= {threshold}" not in source
+        assert f"score > {threshold}" not in source
+
+
+def test_current_answer_misconceptions_stay_separate_from_history():
+    """Test 11 — the contract says 'this answer', and nothing merges history."""
+    reset()
+    answer_attempt(demonstrated=[SORTEDNESS], score=0.3)
+    history = learner_model.build_concept_context("L001", "binary_search")
+    assert history.active_misconceptions == [SORTEDNESS]
+
+    # a later answer that reveals nothing is graded as revealing nothing
+    clean = validate_assessment_result(graded(score=0.9, understanding="mastered"))
+    assert clean.misconceptions == [], (
+        "a historical record must not appear as current evidence"
+    )
+
+    # and the recorded history is untouched by grading
+    after = learner_model.build_concept_context("L001", "binary_search")
+    assert after.active_misconceptions == [SORTEDNESS]
+
+
+def test_valid_result_passes_through_the_agent_unchanged():
+    """Test 12."""
+    original = graded(score=0.72, understanding="partial",
+                      misconceptions=[SORTEDNESS], feedback="Close.")
+    returned = graded_by_agent(original)
+
+    assert returned is original
+    assert returned.score == 0.72
+    assert returned.understanding == "partial"
+    assert returned.misconceptions == [SORTEDNESS]
+    assert returned.feedback == "Close."
+
+
+def test_an_invalid_grade_never_reaches_adaptation():
+    """Test 13 — the boundary stops the flow before anything acts on it."""
+    reset()
+    install_stubs("Binary Search")
+    session = orchestrator.build_learning_session("L001", "Explain binary search")
+
+    reached = {"adaptation": False, "update": False}
+
+    def _bad_evaluate(concept, question, answer):
+        # the real validator, on a grade that breaks the contract
+        return assessment_agent.validate_assessment_result(
+            graded(score=1.4, understanding="mastered")
+        )
+
+    def _watch_adapt(concept, plan, visual, result, concept_context=None):
+        reached["adaptation"] = True
+        return fake_decision()
+
+    orchestrator.evaluate_answer = _bad_evaluate
+    orchestrator.decide_adaptation = _watch_adapt
+
+    before = learner_model.get_or_create_learner("L001").model_copy(deep=True)
+    try:
+        orchestrator.process_learner_answer(
+            "L001", session.concept, session.plan, session.visual_explanation,
+            session.assessment.questions[0], "an answer",
+        )
+    except AssessmentResultInvalid:
+        pass
+    else:
+        raise AssertionError("an invalid grade must abort the flow")
+
+    assert reached["adaptation"] is False, "adaptation must not have run"
+    assert learner_model.get_or_create_learner("L001") == before, (
+        "no learner state may be written from an invalid grade"
+    )
+
+
+def test_targeted_misconception_behaviour_is_untouched():
+    """Test 14 — the resolution lifecycle still works through validation."""
+    reset()
+    answer_attempt(demonstrated=[SORTEDNESS], score=0.3)
+
+    # graded clean on a question that targeted it -> resolved
+    answer_attempt(demonstrated=[], checked=SORTEDNESS, score=0.9,
+                   understanding="mastered")
+    progress = learner_model.get_or_create_learner(
+        "L001"
+    ).concept_progress["binary_search"]
+    assert progress.misconceptions[0].status == "resolved"
+
+    # demonstrated again -> reopened
+    answer_attempt(demonstrated=[SORTEDNESS], score=0.2)
+    assert progress.misconceptions[0].status == "active"
+    assert len(progress.misconceptions) == 1
+
+
+def test_mastery_update_behaviour_is_untouched():
+    """Test 15 — the 0.6/0.4 formula is unaffected by the new boundary."""
+    reset()
+    answer_attempt(score=0.40)
+    answer_attempt(score=0.90)
+    progress = learner_model.get_or_create_learner(
+        "L001"
+    ).concept_progress["binary_search"]
+    assert progress.mastery_score == 0.7
+    assert progress.attempts == 2
+
+
+def test_respond_flow_still_works_with_a_valid_grade():
+    """Test 16."""
+    reset()
+    install_stubs("Binary Search")
+    session = orchestrator.build_learning_session("L001", "Explain binary search")
+
+    captured["stub_result"] = graded(score=0.85, understanding="mastered",
+                                     feedback="Well reasoned.")
+    captured["stub_decision"] = fake_decision(action="increase_difficulty",
+                                              difficulty="intermediate")
+    outcome = orchestrator.process_learner_answer(
+        "L001", session.concept, session.plan, session.visual_explanation,
+        session.assessment.questions[0], "a strong answer",
+    )
+
+    assert outcome.result.score == 0.85
+    assert outcome.decision.action == "increase_difficulty"
+    assert outcome.learner.concept_progress["binary_search"].mastery_score == 0.85
+    assert len(outcome.learner.learning_history) == 1
+
+
+def test_grading_prompt_states_the_contract():
+    """§3 — the coherence rules the validator deliberately does not enforce."""
+    sent = {}
+
+    def _capture(prompt, schema, system_instruction=None):
+        sent["system_instruction"] = system_instruction
+        return graded()
+
+    original = assessment_agent.generate_structured
+    assessment_agent.generate_structured = _capture
+    try:
+        assessment_agent.evaluate_answer(
+            fake_concept("Binary Search"), fake_question(), "an answer"
+        )
+    finally:
+        assessment_agent.generate_structured = original
+
+    instruction = sent["system_instruction"]
+    assert "Every field describes THIS answer" in instruction
+    assert "do not pick one and then invent the other independently" in instruction
+    assert "between 0.0 and 1.0" in instruction
+    assert "only if this answer actually revealed it" in instruction
+    assert "not evidence of what they just wrote" in instruction
+    assert "never blank" in instruction
 
 
 if __name__ == "__main__":

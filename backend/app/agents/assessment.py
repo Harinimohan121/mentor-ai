@@ -15,6 +15,7 @@ from app.models.learning import (
     ConceptAnalysis,
     LearningPlan,
     VisualExplanation,
+    validate_assessment_result,
 )
 from app.services.gemini import generate_structured
 
@@ -41,7 +42,17 @@ EVALUATE_SYSTEM_INSTRUCTION = (
     "empty when the answer is sound. Keep feedback short, specific and "
     "encouraging, addressed directly to the learner. Set understanding "
     "consistently with score: mastered for roughly 0.8 and above, partial "
-    "for roughly 0.4 to 0.8, struggling below that."
+    "for roughly 0.4 to 0.8, struggling below that.\n\n"
+    "Every field describes THIS answer and nothing else. score is "
+    "continuous evidence of how well the answer demonstrated the idea; "
+    "understanding is your qualitative reading of that same answer. Judge "
+    "both from the answer together so they agree — do not pick one and "
+    "then invent the other independently. score must lie between 0.0 and "
+    "1.0. List a misconception only if this answer actually revealed it; "
+    "an empty list is the correct output for a sound answer, and anything "
+    "you may infer about the learner's past is not evidence of what they "
+    "just wrote. Feedback must say something substantive about this "
+    "answer — never blank."
 )
 
 
@@ -136,6 +147,11 @@ def evaluate_answer(
     it to report exactly that, so a learner who had actually resolved it
     would still be marked as holding it — and the resolution signal this
     field exists to produce would be worthless.
+
+    The result is validated before being returned, so nothing downstream
+    ever sees a grade that breaks the contract. Validation happens here
+    rather than in the orchestrator so every caller is covered, including
+    the single-agent debug route.
     """
     prompt = (
         "Grade this learner's answer.\n\n"
@@ -144,8 +160,9 @@ def evaluate_answer(
         f"{question.model_dump_json(indent=2, exclude={'misconception_target'})}"
         f"\n\nLearner's answer:\n{answer}"
     )
-    return generate_structured(
+    result = generate_structured(
         prompt=prompt,
         schema=AssessmentResult,
         system_instruction=EVALUATE_SYSTEM_INSTRUCTION,
     )
+    return validate_assessment_result(result)
