@@ -1717,6 +1717,254 @@ def test_two_learner_histories_produce_materially_different_prompts():
     assert "increase_difficulty" in mastering
 
 
+# --------------------------------------------------------------------------
+# the Visual Explanation Agent implements the plan it is given
+# --------------------------------------------------------------------------
+
+def visual_prompt(plan, concept="Binary Search", **kwargs):
+    """Capture the prompt the visual agent would send, without sending it."""
+    sent = {}
+
+    def _capture(prompt, schema, system_instruction=None):
+        sent["prompt"] = prompt
+        return fake_visual()
+
+    original = visual_agent.generate_structured
+    visual_agent.generate_structured = _capture
+    try:
+        visual_agent.create_visual_explanation(
+            fake_concept(concept), plan, **kwargs
+        )
+    finally:
+        visual_agent.generate_structured = original
+    return sent["prompt"]
+
+
+def plan_with(style, steps):
+    return LearningPlan(
+        steps=list(steps), explanation_style=style, estimated_steps=len(steps)
+    )
+
+
+ANALOGY_PLAN = plan_with(
+    "analogy-based and example-driven",
+    [
+        "Introduce a real-world analogy.",
+        "Connect the analogy to the concept.",
+        "Demonstrate a small concrete example.",
+    ],
+)
+
+
+def test_planner_style_and_steps_reach_the_visual_agent():
+    """Test 1 — the plan arrives as an instruction, not as raw data."""
+    prompt = visual_prompt(ANALOGY_PLAN)
+
+    assert "LEARNING PLAN TO IMPLEMENT" in prompt
+    assert "analogy-based and example-driven" in prompt
+    for step in ANALOGY_PLAN.steps:
+        assert step in prompt, step
+
+    assert "Implement its intent" in prompt
+    assert "Do not replace it with a generic walkthrough" in prompt
+    assert "CONCEPT INFORMATION" in prompt
+
+
+def test_plan_steps_arrive_in_the_planners_order():
+    """Test 2 — ordering must survive into the prompt."""
+    plan = plan_with("step-by-step", [
+        "First review sorted arrays.",
+        "Second find the midpoint.",
+        "Third compare against the target.",
+        "Fourth discard the impossible half.",
+    ])
+    prompt = visual_prompt(plan)
+
+    positions = [prompt.index(step) for step in plan.steps]
+    assert positions == sorted(positions), "steps reordered in the prompt"
+    for number, step in enumerate(plan.steps, 1):
+        assert f"{number}. {step}" in prompt
+
+
+def test_estimated_steps_is_labelled_as_a_hint_not_a_requirement():
+    prompt = visual_prompt(ANALOGY_PLAN)
+    assert "Planning hint" in prompt
+    assert "estimated 3 steps" in prompt
+    assert "more or fewer visual frames" in prompt
+
+
+def test_contrast_plan_reaches_the_agent_with_contrast_guidance():
+    """Test 3 — a misconception-shaped plan, with no learner history."""
+    plan = plan_with("contrast-driven", [
+        "Compare sorted and unsorted arrays.",
+        "Show why midpoint elimination depends on ordering.",
+        "Demonstrate the correct sorted-array process.",
+    ])
+    prompt = visual_prompt(plan)
+
+    assert "Compare sorted and unsorted arrays." in prompt
+    assert "depends on ordering" in prompt
+    assert "show the case that fails alongside the case" in prompt
+
+    # the agent is told the plan's intent, never the learner's past: no
+    # history reaches it, and it is told not to invent any
+    for history in ("previous attempt", "previously struggled", "mastery",
+                    "attempts so far", "not yet disproved", "last graded"):
+        assert history not in prompt.lower(), history
+    assert "do not invent misconceptions they might hold" in prompt
+
+
+def test_challenge_plan_reaches_the_agent():
+    """Test 4."""
+    plan = plan_with("application-focused", [
+        "Present a less guided example.",
+        "Highlight only the necessary state.",
+        "Let the learner reason about the next decision.",
+    ])
+    prompt = visual_prompt(plan)
+
+    assert "application-focused" in prompt
+    assert "Let the learner reason about the next decision." in prompt
+    assert "less guided example" in prompt
+    assert "leave more of the reasoning to the learner" in prompt
+
+
+def test_visual_agent_has_no_learner_state_dependency():
+    """Test 5 — enforced by inspecting the module's imports."""
+    import ast
+    import pathlib
+
+    source = pathlib.Path(visual_agent.__file__).read_text(encoding="utf-8")
+    imported: set[str] = set()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module)
+        elif isinstance(node, ast.Import):
+            imported.update(alias.name for alias in node.names)
+
+    forbidden = ("learner_model", "orchestrat", "assessment", "adaptation",
+                 "learning_planner")
+    for module in imported:
+        for banned in forbidden:
+            assert banned not in module, (
+                f"visual agent must not import {module}"
+            )
+    assert imported == {"app.models.learning", "app.services.gemini"}, imported
+
+
+def test_visual_prompt_keeps_the_concept_id_boundary():
+    """Test 6."""
+    prompt = visual_prompt(ANALOGY_PLAN)
+    assert "Binary Search" in prompt
+    assert "binary_search" not in prompt
+    assert "concept_id" not in prompt
+    for field in ("concept", "difficulty", "prerequisites", "subtopics",
+                  "learning_objective"):
+        assert f'"{field}"' in prompt, field
+
+
+def test_visual_agent_returns_the_unchanged_public_schema():
+    """Test 7 — the contract the frontend depends on is untouched."""
+    expected = fake_visual()
+
+    def _stub(prompt, schema, system_instruction=None):
+        assert schema is VisualExplanation
+        return expected
+
+    original = visual_agent.generate_structured
+    visual_agent.generate_structured = _stub
+    try:
+        result = visual_agent.create_visual_explanation(
+            fake_concept("Binary Search"), ANALOGY_PLAN
+        )
+    finally:
+        visual_agent.generate_structured = original
+
+    assert isinstance(result, VisualExplanation)
+    assert result is expected
+    assert set(VisualExplanation.model_fields) == {
+        "visual_type", "title", "description", "steps"
+    }
+    assert set(VisualStep.model_fields) == {"step", "elements", "explanation"}
+    assert set(VisualElement.model_fields) == {"value", "state"}
+
+
+def test_invalid_visual_output_is_still_rejected():
+    """Test 8 — validation must not be weakened."""
+    from pydantic import ValidationError
+
+    try:
+        VisualElement(value="1", state="mysteriously_gone")
+    except ValidationError:
+        pass
+    else:
+        raise AssertionError("an unknown element state must be rejected")
+
+    try:
+        VisualExplanation(visual_type="flowchart", title="t",
+                          description="d", steps=[])
+    except ValidationError:
+        pass
+    else:
+        raise AssertionError("an unsupported visual_type must be rejected")
+
+    try:
+        VisualStep(step=1, elements=[VisualElement(value="1", state="default")])
+    except ValidationError:
+        pass
+    else:
+        raise AssertionError("a step without an explanation must be rejected")
+
+
+def test_plain_two_argument_call_still_works():
+    """Test 9 — no new mandatory argument."""
+    prompt = visual_prompt(fake_plan())
+    assert "LEARNING PLAN TO IMPLEMENT" in prompt
+    assert "RE-explanation" not in prompt, (
+        "a first teaching must not be framed as a re-explanation"
+    )
+
+
+def test_re_explanation_arguments_still_apply_on_top_of_the_plan():
+    """The adaptation path keeps working alongside the plan section."""
+    prompt = visual_prompt(
+        ANALOGY_PLAN,
+        explanation_style="counterexample-driven",
+        target_misconception="Thinks the array need not be sorted",
+        difficulty="beginner",
+    )
+    assert "LEARNING PLAN TO IMPLEMENT" in prompt
+    assert "RE-explanation" in prompt
+    assert "Thinks the array need not be sorted" in prompt
+    assert "counterexample-driven" in prompt
+
+
+def test_two_different_plans_produce_different_visual_instructions():
+    """Guard against the plan being carried but ignored."""
+    analogy = visual_prompt(ANALOGY_PLAN)
+    challenge = visual_prompt(plan_with("application-focused", [
+        "Present a less guided example.",
+        "Let the learner infer the next elimination.",
+    ]))
+
+    assert analogy != challenge
+    assert "analogy-based and example-driven" in analogy
+    assert "analogy-based and example-driven" not in challenge
+    assert "Let the learner infer the next elimination." in challenge
+    assert "Let the learner infer the next elimination." not in analogy
+    assert "estimated 3 steps" in analogy
+    assert "estimated 2 steps" in challenge
+
+
+def test_visual_validity_rules_are_stated():
+    prompt = visual_prompt(ANALOGY_PLAN)
+    assert "VISUAL VALIDITY RULES" in prompt
+    assert "Number the steps from 1 upward" in prompt
+    assert "still a valid candidate" in prompt
+    assert "only for an element the example actually locates" in prompt
+    assert "non-empty explanation" in prompt
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     failures = 0
