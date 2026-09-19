@@ -94,12 +94,67 @@ def _plan_for_prompt(plan: LearningPlan) -> str:
     )
 
 
+def _adaptation_block(
+    action: str | None,
+    explanation_style: str | None,
+    target_misconception: str | None,
+    difficulty: str | None,
+) -> str:
+    """Render an AdaptationDecision as instructions to carry out.
+
+    The framing depends on which action was decided, because the two that
+    reach here mean opposite things about the learner. Telling a model
+    that someone "did not grasp it" when they in fact just demonstrated
+    mastery would produce exactly the remedial re-teaching the decision
+    was trying to avoid.
+    """
+    if action == "increase_difficulty":
+        opening = (
+            "\n\nADAPTATION DECISION TO IMPLEMENT — raise the challenge"
+            "\nThe learner has already shown they understand this concept "
+            "at its current level. Do not re-teach it as though they "
+            "struggled and do not repeat the basics. Build a more "
+            "demanding treatment of the same concept: a less guided "
+            "example, an application, or a case that stretches the idea."
+        )
+    else:
+        # re_explain, and the legacy call shape that passes hints with no
+        # action named.
+        opening = (
+            "\n\nADAPTATION DECISION TO IMPLEMENT — RE-explanation"
+            "\nThe learner already worked through a visualization of this "
+            "concept and did not grasp it, so do not simply restate the "
+            "previous approach:"
+        )
+
+    block = opening
+    if target_misconception:
+        block += (
+            "\n- Specifically correct this misconception, making the "
+            f"steps confront it head on: {target_misconception}"
+        )
+    if explanation_style:
+        block += f"\n- Use this explanation style instead: {explanation_style}"
+    if difficulty:
+        block += f"\n- Pitch the steps at this difficulty: {difficulty}"
+
+    block += (
+        "\n\nThese instructions come from the Adaptation Agent, which chose "
+        "them from the learner's assessment — evidence you cannot see. "
+        "Carry them out. It is not yours to judge whether the learner is "
+        "struggling, which misconception matters, or whether the "
+        "difficulty should change; those are already decided."
+    )
+    return block
+
+
 def create_visual_explanation(
     concept: ConceptAnalysis,
     plan: LearningPlan,
     explanation_style: str | None = None,
     target_misconception: str | None = None,
     difficulty: str | None = None,
+    adaptation_action: str | None = None,
 ) -> VisualExplanation:
     """Ask Gemini to turn a ConceptAnalysis + LearningPlan into a step-by-step visual.
 
@@ -109,10 +164,12 @@ def create_visual_explanation(
     cannot profile the learner or judge their mastery, and it must not
     invent either.
 
-    The three optional arguments carry an AdaptationDecision's instructions
-    for a re-explanation, and are the one case where teaching direction
-    arrives from somewhere other than the plan. Omitting them — as /learn
-    does — leaves the prompt to the plan alone.
+    The four optional arguments carry an AdaptationDecision's instructions,
+    the one case where teaching direction arrives from somewhere other
+    than the plan. `adaptation_action` says which decision they came from,
+    because re_explain and increase_difficulty mean opposite things about
+    how the learner performed. Omitting them — as /learn does — leaves the
+    prompt to the plan alone.
     """
     prompt = (
         "Design a step-by-step array visualization that carries out the "
@@ -125,20 +182,10 @@ def create_visual_explanation(
     )
 
     if explanation_style or target_misconception or difficulty:
-        prompt += (
-            "\n\nIMPORTANT — this is a RE-explanation. The learner already "
-            "worked through a visualization of this concept and did not "
-            "grasp it, so do not simply restate the previous approach:"
+        prompt += _adaptation_block(
+            adaptation_action, explanation_style, target_misconception,
+            difficulty,
         )
-        if target_misconception:
-            prompt += (
-                "\n- Specifically correct this misconception, making the "
-                f"steps confront it head on: {target_misconception}"
-            )
-        if explanation_style:
-            prompt += f"\n- Use this explanation style instead: {explanation_style}"
-        if difficulty:
-            prompt += f"\n- Pitch the steps at this difficulty: {difficulty}"
 
     return generate_structured(
         prompt=prompt,

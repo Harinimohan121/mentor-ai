@@ -120,14 +120,26 @@ def process_learner_answer(
         concept_context=prior_context,
     )
 
+    # Carry out the decision rather than re-deciding it. Two actions ask
+    # for new teaching on the same concept and get it, each framed by
+    # what the decision actually meant:
+    #
+    #   re_explain          teach it again differently
+    #   increase_difficulty teach it harder
+    #   move_to_next        no next concept exists to teach yet
+    #   reassess            asks for another question, not another lesson
+    #
+    # The style, target and difficulty come from the decision untouched —
+    # the orchestrator supplies no educational judgement of its own.
     next_visual_explanation = None
-    if decision.action == "re_explain":
+    if decision.action in ("re_explain", "increase_difficulty"):
         next_visual_explanation = create_visual_explanation(
             concept,
             plan,
             explanation_style=decision.new_explanation_style,
             target_misconception=decision.target_misconception,
             difficulty=decision.difficulty,
+            adaptation_action=decision.action,
         )
 
     learner = update_learner_from_result(

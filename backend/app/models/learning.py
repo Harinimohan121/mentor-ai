@@ -329,12 +329,13 @@ class AdaptationOutcome(BaseModel):
     """What the orchestrator hands back once the learner has answered.
 
     Carries how the learner did, what Mentor decided to do about it, and —
-    when the decision was to re-teach — the replacement explanation itself.
+    when the decision called for new teaching — the explanation itself.
 
-    Only the re_explain branch is carried out. increase_difficulty and
-    move_to_next are returned as decisions for the caller to drive, since
-    acting on them means choosing new material rather than re-teaching the
-    same concept.
+    The two actions that ask for more teaching on the same concept are
+    carried out: re_explain produces a different explanation, and
+    increase_difficulty a more demanding one. move_to_next is returned as
+    a decision only, since no next-concept mechanism exists yet, and
+    reassess asks for another question rather than another lesson.
     """
 
     result: AssessmentResult
@@ -345,7 +346,10 @@ class AdaptationOutcome(BaseModel):
     next_visual_explanation: VisualExplanation | None = Field(
         default=None,
         description=(
-            "A fresh explanation targeting the learner's misconception. "
-            "Present only when the decision was re_explain."
+            "A newly generated explanation carrying out the decision — "
+            "re-teaching for re_explain, a harder treatment for "
+            "increase_difficulty. Never the previous explanation reused. "
+            "Null for move_to_next and reassess, which call for no new "
+            "lesson on this concept."
         ),
     )

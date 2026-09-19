@@ -69,10 +69,10 @@ def fake_plan(style="diagram-driven"):
     )
 
 
-def fake_visual():
+def fake_visual(title="Stub visual"):
     return VisualExplanation(
         visual_type="array",
-        title="Stub visual",
+        title=title,
         description="Stub.",
         steps=[
             VisualStep(
@@ -124,9 +124,16 @@ def install_stubs(concept_name="Heap"):
         return fake_plan()
 
     def _visual(concept, plan, explanation_style=None,
-                target_misconception=None, difficulty=None):
+                target_misconception=None, difficulty=None,
+                adaptation_action=None):
+        captured["visual_concept"] = concept
+        captured["visual_plan"] = plan
         captured["visual_style"] = explanation_style
-        return fake_visual()
+        captured["visual_target"] = target_misconception
+        captured["visual_difficulty"] = difficulty
+        captured["visual_action"] = adaptation_action
+        captured["visual_calls"] = captured.get("visual_calls", 0) + 1
+        return fake_visual(title=f"generated for {adaptation_action}")
 
     def _assessment(concept, plan, visual, concept_context=None):
         captured["assessment_concept"] = concept
@@ -326,7 +333,15 @@ def test_adaptive_respond_flow_is_unbroken():
     assert len(outcome.learner.learning_history) == 1
 
 
-def test_mastered_branch_still_skips_re_explanation():
+def test_mastered_branch_is_challenged_not_re_explained():
+    """increase_difficulty now produces a harder lesson, not nothing.
+
+    Renamed and re-pointed: this previously asserted that mastery
+    produced no explanation at all, which was the gap rather than the
+    intent. The intent — never re-teach a learner as though they
+    struggled — is now asserted directly, against the framing the visual
+    agent is given.
+    """
     reset()
     install_stubs("Binary Search")
     session = orchestrator.build_learning_session("L001", "Explain binary search")
@@ -342,7 +357,12 @@ def test_mastered_branch_still_skips_re_explanation():
     )
 
     assert outcome.decision.action == "increase_difficulty"
-    assert outcome.next_visual_explanation is None
+    assert outcome.next_visual_explanation is not None
+    assert captured["visual_action"] == "increase_difficulty", (
+        "the visual agent must be told this is a challenge, not a re-teach"
+    )
+    assert captured["visual_difficulty"] == "intermediate"
+    assert captured["visual_target"] is None
     assert outcome.learner.current_level == "intermediate"
 
 
@@ -1482,7 +1502,8 @@ def test_respond_end_to_end_updates_mastery_by_the_formula():
     assert outcome.learner.learning_history[-1].mastery_after_attempt == 0.70
     assert progress.misconceptions[0].status == "resolved"
     assert outcome.decision.action == "increase_difficulty"
-    assert outcome.next_visual_explanation is None
+    # increase_difficulty now yields a harder lesson rather than nothing
+    assert outcome.next_visual_explanation is not None
 
 
 # --------------------------------------------------------------------------
@@ -2597,6 +2618,272 @@ def test_grading_prompt_states_the_contract():
     assert "only if this answer actually revealed it" in instruction
     assert "not evidence of what they just wrote" in instruction
     assert "never blank" in instruction
+
+
+# --------------------------------------------------------------------------
+# the adaptation decision is executed faithfully
+# --------------------------------------------------------------------------
+
+def respond_with(decision, result=None, learner_id="L001",
+                 answer="an answer", concept="Binary Search"):
+    """Run the real respond flow with a stubbed grade and decision."""
+    install_stubs(concept)
+    session = orchestrator.build_learning_session(learner_id, "Explain it")
+    captured["stub_result"] = result or fake_result(0.25, "struggling",
+                                                    [SORTEDNESS_LONG])
+    captured["stub_decision"] = decision
+    captured["visual_calls"] = 0
+    outcome = orchestrator.process_learner_answer(
+        learner_id, session.concept, session.plan, session.visual_explanation,
+        session.assessment.questions[0], answer,
+    )
+    return session, outcome
+
+
+def test_re_explain_generates_a_new_visual_explanation():
+    """Test 1."""
+    reset()
+    _, outcome = respond_with(fake_decision(action="re_explain",
+                                            style="contrast-driven"))
+    assert outcome.next_visual_explanation is not None
+    assert captured["visual_calls"] == 1, "exactly one new explanation"
+    assert captured["visual_action"] == "re_explain"
+
+
+def test_re_explain_passes_the_target_misconception_through():
+    """Test 2."""
+    reset()
+    decision = AdaptationDecision(
+        action="re_explain", reason="r",
+        target_misconception=SORTEDNESS_LONG,
+        new_explanation_style="contrast-driven", difficulty="beginner",
+    )
+    respond_with(decision)
+    assert captured["visual_target"] == SORTEDNESS_LONG
+
+
+def test_re_explain_passes_the_new_explanation_style_through():
+    """Test 3."""
+    reset()
+    respond_with(fake_decision(action="re_explain", style="analogy-driven"))
+    assert captured["visual_style"] == "analogy-driven"
+
+
+def test_re_explain_passes_the_requested_difficulty_through():
+    """Test 4."""
+    reset()
+    respond_with(fake_decision(action="re_explain", style="x",
+                               difficulty="beginner"))
+    assert captured["visual_difficulty"] == "beginner"
+
+
+def test_re_explain_keeps_the_same_concept():
+    """Test 5 — adaptation re-teaches; it never switches subject."""
+    reset()
+    session, _ = respond_with(fake_decision(action="re_explain", style="x"))
+    assert captured["visual_concept"].concept_id == session.concept.concept_id
+    assert captured["visual_concept"].concept == "Binary Search"
+
+
+def test_re_explain_does_not_reuse_the_previous_explanation():
+    """Test 6 — stale output must not be passed off as adaptation."""
+    reset()
+    session, outcome = respond_with(fake_decision(action="re_explain",
+                                                  style="contrast-driven"))
+    previous = session.visual_explanation
+    fresh = outcome.next_visual_explanation
+
+    assert fresh is not previous, "the previous object was handed back"
+    assert fresh.title != previous.title, "the visual agent was not re-run"
+    assert fresh.title == "generated for re_explain"
+
+
+def test_increase_difficulty_is_not_framed_as_a_struggling_re_explanation():
+    """Test 7."""
+    reset()
+    _, outcome = respond_with(
+        fake_decision(action="increase_difficulty", difficulty="intermediate"),
+        result=fake_result(0.95, "mastered"),
+    )
+    assert outcome.next_visual_explanation is not None
+    assert captured["visual_action"] == "increase_difficulty"
+    assert captured["visual_difficulty"] == "intermediate"
+    assert captured["visual_target"] is None, (
+        "a mastered learner has no misconception to target"
+    )
+
+    # and the prompt the real agent would build says so
+    prompt = visual_prompt(
+        fake_plan(), difficulty="intermediate",
+        adaptation_action="increase_difficulty",
+    )
+    assert "raise the challenge" in prompt
+    assert "did not grasp it" not in prompt
+    assert "do not repeat the basics" in prompt
+
+
+def test_move_to_next_generates_no_explanation():
+    """Test 8 — no next-concept mechanism exists, so nothing is invented."""
+    reset()
+    _, outcome = respond_with(
+        fake_decision(action="move_to_next"),
+        result=fake_result(0.95, "mastered"),
+    )
+    assert outcome.next_visual_explanation is None
+    assert captured["visual_calls"] == 0
+    assert outcome.decision.action == "move_to_next", "the decision survives"
+
+
+def test_reassess_updates_mastery_exactly_once_and_teaches_nothing():
+    """Test 9."""
+    reset()
+    answer_attempt(score=0.40)
+    _, outcome = respond_with(
+        fake_decision(action="reassess"),
+        result=fake_result(0.90, "partial"),
+    )
+
+    progress = outcome.learner.concept_progress["binary_search"]
+    assert progress.attempts == 2, "one answer, one attempt"
+    assert progress.mastery_score == 0.7, "0.6*0.9 + 0.4*0.4, applied once"
+    assert len(outcome.learner.learning_history) == 2
+    assert outcome.next_visual_explanation is None
+    assert captured["visual_calls"] == 0
+
+
+def test_the_decision_alone_mutates_no_learner_state():
+    """Test 10."""
+    reset()
+    answer_attempt(demonstrated=[SORTEDNESS], score=0.40)
+    before = learner_model.get_or_create_learner("L001").model_copy(deep=True)
+
+    decide_with(fake_result(0.9, "mastered"),
+                fake_decision(action="increase_difficulty"))
+
+    assert learner_model.get_or_create_learner("L001") == before
+
+
+def test_learner_model_records_the_selected_action():
+    """Test 11."""
+    reset()
+    for action, result in (
+        ("re_explain", fake_result(0.2, "struggling")),
+        ("reassess", fake_result(0.5, "partial")),
+        ("move_to_next", fake_result(0.95, "mastered")),
+    ):
+        reset()
+        _, outcome = respond_with(fake_decision(action=action, style="x"),
+                                  result=result)
+        assert outcome.learner.learning_history[-1].adaptation_action == action
+
+
+def test_misconception_resolution_survives_the_execution_change():
+    """Test 12."""
+    reset()
+    answer_attempt(demonstrated=[SORTEDNESS], score=0.3)
+    answer_attempt(demonstrated=[], checked=SORTEDNESS, score=0.9,
+                   understanding="mastered")
+    progress = learner_model.get_or_create_learner(
+        "L001"
+    ).concept_progress["binary_search"]
+    assert progress.misconceptions[0].status == "resolved"
+
+    answer_attempt(demonstrated=[SORTEDNESS], score=0.2)
+    assert progress.misconceptions[0].status == "active"
+    assert len(progress.misconceptions) == 1
+
+
+def test_mastery_formula_survives_the_execution_change():
+    """Test 13."""
+    reset()
+    answer_attempt(score=0.40)
+    answer_attempt(score=0.90)
+    progress = learner_model.get_or_create_learner(
+        "L001"
+    ).concept_progress["binary_search"]
+    assert progress.mastery_score == 0.7
+    assert progress.attempts == 2
+
+
+def test_respond_flow_remains_intact_end_to_end():
+    """Test 14."""
+    reset()
+    _, outcome = respond_with(
+        fake_decision(action="re_explain", style="contrast-driven"),
+        result=fake_result(0.25, "struggling", [SORTEDNESS_LONG]),
+    )
+    assert outcome.result.score == 0.25
+    assert outcome.decision.action == "re_explain"
+    assert outcome.next_visual_explanation is not None
+    progress = outcome.learner.concept_progress["binary_search"]
+    assert progress.attempts == 1
+    assert progress.mastery_score == 0.25
+    assert [m.misconception for m in progress.misconceptions] == [
+        SORTEDNESS_LONG
+    ]
+
+
+def test_re_explain_works_without_a_target_misconception():
+    """Test 15."""
+    reset()
+    decision = AdaptationDecision(
+        action="re_explain", reason="r", target_misconception=None,
+        new_explanation_style="analogy-driven", difficulty="beginner",
+    )
+    _, outcome = respond_with(decision)
+    assert outcome.next_visual_explanation is not None
+    assert captured["visual_target"] is None
+    assert captured["visual_style"] == "analogy-driven"
+
+    prompt = visual_prompt(fake_plan(), explanation_style="analogy-driven",
+                           adaptation_action="re_explain")
+    assert "RE-explanation" in prompt
+    assert "analogy-driven" in prompt
+    assert "confront it head on" not in prompt
+
+
+def test_re_explain_works_without_a_new_explanation_style():
+    """Test 16 — the plan's own style remains the fallback."""
+    reset()
+    decision = AdaptationDecision(
+        action="re_explain", reason="r",
+        target_misconception=SORTEDNESS_LONG,
+        new_explanation_style=None, difficulty="beginner",
+    )
+    _, outcome = respond_with(decision)
+    assert outcome.next_visual_explanation is not None
+    assert captured["visual_style"] is None
+    assert captured["visual_target"] == SORTEDNESS_LONG
+    # the plan still reaches the agent, so its style still applies
+    assert captured["visual_plan"].explanation_style == "diagram-driven"
+
+    prompt = visual_prompt(fake_plan(), target_misconception=SORTEDNESS_LONG,
+                           adaptation_action="re_explain")
+    assert "Use this explanation style instead" not in prompt
+    assert "diagram-driven" in prompt, "the plan's own style survives"
+
+
+def test_visual_agent_is_told_the_decision_is_not_its_to_second_guess():
+    """§2 — the agent implements; it does not re-judge the learner."""
+    prompt = visual_prompt(fake_plan(), explanation_style="contrast-driven",
+                           adaptation_action="re_explain")
+    assert "These instructions come from the Adaptation Agent" in prompt
+    assert "Carry them out" in prompt
+    assert "not yours to judge whether the learner is struggling" in prompt
+
+
+def test_the_two_teaching_actions_are_framed_differently():
+    """The same arguments must not produce the same instruction."""
+    re_explain = visual_prompt(fake_plan(), difficulty="beginner",
+                               adaptation_action="re_explain")
+    harder = visual_prompt(fake_plan(), difficulty="advanced",
+                           adaptation_action="increase_difficulty")
+
+    assert re_explain != harder
+    assert "did not grasp it" in re_explain
+    assert "did not grasp it" not in harder
+    assert "already shown they understand" in harder
+    assert "already shown they understand" not in re_explain
 
 
 if __name__ == "__main__":
