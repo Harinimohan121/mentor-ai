@@ -1073,6 +1073,11 @@ def test_the_frontend_was_not_changed_to_accommodate_this():
 
 
 if __name__ == "__main__":
+    # Close the route to the live API before a single test runs.
+    from no_gemini import install
+
+    install()
+
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     failures = 0
     for test in tests:

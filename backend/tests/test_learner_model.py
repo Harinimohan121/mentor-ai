@@ -239,6 +239,11 @@ def test_out_of_range_score_is_clamped_not_crashed():
 
 
 if __name__ == "__main__":
+    # Close the route to the live API before a single test runs.
+    from no_gemini import install
+
+    install()
+
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     failures = 0
     for test in tests:

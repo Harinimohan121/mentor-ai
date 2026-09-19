@@ -1150,6 +1150,11 @@ def test_the_animation_component_is_reused_for_every_explanation():
 
 
 if __name__ == "__main__":
+    # Close the route to the live API before a single test runs.
+    from no_gemini import install
+
+    install()
+
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     failures = 0
     for test in tests:

@@ -3369,6 +3369,11 @@ def test_raise_difficulty_direction_is_absent_without_the_decision():
 
 
 if __name__ == "__main__":
+    # Close the route to the live API before a single test runs.
+    from no_gemini import install
+
+    install()
+
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     failures = 0
     for test in tests:

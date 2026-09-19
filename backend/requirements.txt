@@ -9,8 +9,14 @@ h11==0.16.0
 httpcore2==2.12.0
 httpx2==2.12.0
 idna==3.19
+# Video rendering. imageio-ffmpeg ships its own ffmpeg binary, so nothing
+# has to be installed on the machine; Pillow draws the frames. MoviePy is
+# deliberately absent — every frame is composed here, so its clip layer
+# (and numpy, proglog, tqdm behind it) would buy nothing.
+imageio-ffmpeg==0.6.0
 jiter==0.16.0
 openai==3.8.0
+Pillow==12.3.0
 pydantic==2.13.4
 pydantic_core==2.46.4
 python-dotenv==1.2.3

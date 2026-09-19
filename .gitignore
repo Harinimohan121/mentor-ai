@@ -14,6 +14,10 @@ node_modules/
 .next/
 dist/
 
+# Rendered videos are build output: reproducible from the lesson that
+# produced them, and large. Regenerate rather than commit.
+backend/generated_videos/
+
 # IDE
 .vscode/
 
