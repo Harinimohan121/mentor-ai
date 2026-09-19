@@ -1,0 +1,104 @@
+# Mentor
+
+**A Multi-Agent AI Platform for Adaptive Visual Learning.**
+
+You describe what you want to understand, in your own words. Mentor works out
+what concept that is, plans how to teach it to *you*, explains it as a
+step-by-step visualization, checks whether it landed, and changes its approach
+based on your answer.
+
+```
+your request
+   ↓  Concept Analysis      what do you actually need to learn?
+   ↓  Learning Planner      how should this learner be taught it?
+   ↓  Visual Explanation    what does that plan look like as a diagram?
+   ↓  Assessment            did it land?
+   ↓  Adaptation            what should change next?
+   ↓  Learner Model         what is worth remembering about this learner?
+   ↺  teach again, differently
+```
+
+The learner model keeps mastery, misconceptions and which teaching styles have
+worked, so a second session on the same concept resumes rather than restarts,
+and a new concept is pitched using what was learned about *how* this person
+learns — without carrying over what they knew about an unrelated topic.
+
+## Running it
+
+Two services. Both need to be running.
+
+### Backend — FastAPI, port 8000
+
+```bash
+cd backend
+python -m venv .venv
+.venv/Scripts/pip install -r requirements.txt     # Windows
+# .venv/bin/pip install -r requirements.txt       # macOS / Linux
+
+cp .env.example .env        # then add your Gemini API key
+.venv/Scripts/python -m uvicorn main:app --reload --port 8000
+```
+
+`backend/.env`:
+
+```
+GEMINI_API_KEY=your-key-here
+GEMINI_MODEL=gemini-3.5-flash-lite
+```
+
+A key comes from [Google AI Studio](https://aistudio.google.com/apikey). Check
+the free-tier request limit for whichever model you pick — one lesson costs
+about four model calls, and answering a question costs two or three more.
+
+### Frontend — React + Vite, port 5173
+
+```bash
+cd frontend
+npm install
+npm run dev
+```
+
+Then open **http://localhost:5173**.
+
+The frontend expects the API at `http://127.0.0.1:8000`. To point it elsewhere,
+copy `frontend/.env.example` to `frontend/.env` and set `VITE_MENTOR_API_URL`.
+If you move the frontend off port 5173, add its origin to `CORS_ORIGINS` in
+`backend/.env` or the browser will block the calls.
+
+## Tests
+
+```bash
+cd backend
+.venv/Scripts/python tests/test_learner_context.py
+.venv/Scripts/python tests/test_learner_model.py
+```
+
+172 tests, none of which call Gemini — the agents are stubbed, so the suite is
+free to run and safe to repeat.
+
+```bash
+cd frontend
+npm run build      # type-checks and builds
+```
+
+## Layout
+
+```
+backend/
+  main.py                    HTTP layer: routes and request/response models
+  app/
+    agents/                  one file per agent, none of which know each other
+    models/                  the contracts agents pass between them
+    orchestration/           the only place agents are sequenced
+    services/                Gemini client, and the learner model
+  tests/
+frontend/
+  src/
+    api/                     the only place the browser calls the API
+    components/              one per stage of the learning experience
+```
+
+The frontend is a client and nothing more. It does not identify concepts, grade
+answers, track mastery or decide what to teach next — all of that is the
+backend's, and duplicating any of it in the browser would just create a second
+version that drifts.

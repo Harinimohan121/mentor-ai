@@ -17,6 +17,20 @@ class Settings:
     # currently-available lite model. GEMINI_MODEL in .env overrides this.
     gemini_model: str = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
+    # Browsers block cross-origin calls unless the API says otherwise, and
+    # the frontend dev server runs on a different port to this API. Vite's
+    # default is 5173; both loopback spellings are listed because a browser
+    # treats them as separate origins. Override in .env for any other host;
+    # nothing here is a deployment URL.
+    cors_origins: list[str] = [
+        origin.strip()
+        for origin in os.environ.get(
+            "CORS_ORIGINS",
+            "http://localhost:5173,http://127.0.0.1:5173",
+        ).split(",")
+        if origin.strip()
+    ]
+
     def validate(self) -> None:
         if not self.gemini_api_key:
             raise RuntimeError(

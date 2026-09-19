@@ -1,9 +1,11 @@
 from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from app.agents.adaptation import decide_adaptation
 from app.agents.assessment import create_assessment, evaluate_answer
 from app.agents.concept_analysis import analyze_concept
+from app.config import settings
 from app.models.learning import (
     AdaptationDecision,
     AdaptationOutcome,
@@ -25,6 +27,16 @@ app = FastAPI(
     title="Mentor AI",
     description="Multi-Agent AI Platform for Adaptive Visual Learning",
     version="0.1.0"
+)
+
+# The frontend is served from its own dev-server origin, so without this
+# the browser refuses every call to this API. Origins come from config so
+# no host is hardcoded here.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.cors_origins,
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type"],
 )
 
 

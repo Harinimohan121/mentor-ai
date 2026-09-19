@@ -7,10 +7,12 @@ venv/
 # Environment variables
 .env
 .env.*
+!.env.example
 
 # Node
 node_modules/
 .next/
+dist/
 
 # IDE
 .vscode/
