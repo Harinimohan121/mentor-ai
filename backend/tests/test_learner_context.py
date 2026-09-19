@@ -39,10 +39,13 @@ from app.models.learning import (
     ConceptExplanation,
     ConceptExplanationInvalid,
     LearningPlan,
+    LessonElement,
+    LessonScene,
     MAX_QUESTIONS,
     SubmittedAnswer,
     VisualElement,
     VisualExplanation,
+    VisualLesson,
     VisualStep,
     grade_submission,
     validate_assessment,
@@ -93,6 +96,40 @@ def fake_visual(title="Stub visual"):
                 elements=[VisualElement(value="1", state="default")],
                 explanation="Stub step.",
             )
+        ],
+    )
+
+
+def fake_lesson(title="Stub lesson"):
+    """A VisualLesson that clears the real validator.
+
+    What the visual agent produces now. fake_visual() below is still the
+    projection of one — the shape the frontend and the other agents
+    receive — so both builders are needed.
+    """
+    return VisualLesson(
+        title=title,
+        introduction="A stub introduction to the stub lesson.",
+        scenes=[
+            LessonScene(
+                scene_id="stub_setup",
+                purpose="setup",
+                elements=[LessonElement(id="cell_1", kind="array", value="1")],
+                caption="Stub caption.",
+                narration="A stub narration for the first scene.",
+            ),
+            LessonScene(
+                scene_id="stub_step",
+                purpose="step",
+                elements=[
+                    LessonElement(
+                        id="cell_1", kind="array", value="1",
+                        state="highlighted",
+                    )
+                ],
+                caption="Stub caption two.",
+                narration="A stub narration for the second scene.",
+            ),
         ],
     )
 
@@ -221,6 +258,10 @@ def install_stubs(concept_name="Heap"):
         captured.setdefault("plans_built", []).append(built)
         return built
 
+    # The orchestrator asks for the full lesson and projects it itself,
+    # so this stands in for create_visual_lesson. The captured keys keep
+    # their old names: what the agent is handed has not changed, only
+    # what it hands back.
     def _visual(concept, plan, explanation_style=None,
                 target_misconception=None, difficulty=None,
                 adaptation_action=None):
@@ -231,7 +272,7 @@ def install_stubs(concept_name="Heap"):
         captured["visual_difficulty"] = difficulty
         captured["visual_action"] = adaptation_action
         captured["visual_calls"] = captured.get("visual_calls", 0) + 1
-        return fake_visual(title=f"generated for {adaptation_action}")
+        return fake_lesson(title=f"generated for {adaptation_action}")
 
     def _assessment(concept, plan, visual, explanation=None,
                     concept_context=None):
@@ -254,7 +295,7 @@ def install_stubs(concept_name="Heap"):
     orchestrator.analyze_concept = _analyze
     orchestrator.create_concept_explanation = _explain
     orchestrator.create_learning_plan = _plan
-    orchestrator.create_visual_explanation = _visual
+    orchestrator.create_visual_lesson = _visual
     orchestrator.create_assessment = _assessment
     orchestrator.evaluate_assessment = _evaluate
     orchestrator.decide_adaptation = _adapt
@@ -1356,7 +1397,7 @@ def test_every_agent_that_sends_a_concept_omits_its_id():
     cases = [
         (planner_agent, fake_plan(),
          lambda: planner_agent.create_learning_plan(concept)),
-        (visual_agent, fake_visual(),
+        (visual_agent, fake_lesson(),
          lambda: visual_agent.create_visual_explanation(concept, fake_plan())),
         (assessment_agent, fake_assessment(),
          lambda: assessment_agent.create_assessment(
@@ -1875,7 +1916,9 @@ def visual_prompt(plan, concept="Binary Search", **kwargs):
 
     def _capture(prompt, schema, system_instruction=None):
         sent["prompt"] = prompt
-        return fake_visual()
+        # The agent now asks Gemini for a lesson and projects it, so the
+        # stubbed model has to return one.
+        return fake_lesson()
 
     original = visual_agent.generate_structured
     visual_agent.generate_structured = _capture
@@ -1938,7 +1981,9 @@ def test_estimated_steps_is_labelled_as_a_hint_not_a_requirement():
     prompt = visual_prompt(ANALOGY_PLAN)
     assert "Planning hint" in prompt
     assert "estimated 3 steps" in prompt
-    assert "more or fewer visual frames" in prompt
+    # "frames" became "scenes" with the lesson contract; the point of the
+    # assertion — that the count is a hint, not a quota — is unchanged.
+    assert "more or fewer scenes" in prompt
 
 
 def test_contrast_plan_reaches_the_agent_with_contrast_guidance():
@@ -2012,12 +2057,17 @@ def test_visual_prompt_keeps_the_concept_id_boundary():
 
 
 def test_visual_agent_returns_the_unchanged_public_schema():
-    """Test 7 — the contract the frontend depends on is untouched."""
-    expected = fake_visual()
+    """Test 7 — the contract the frontend depends on is untouched.
 
+    The agent now asks Gemini for a VisualLesson and projects it down,
+    so what is checked here is the part that actually matters to a
+    caller: the same call still returns the same shape.
+    """
     def _stub(prompt, schema, system_instruction=None):
-        assert schema is VisualExplanation
-        return expected
+        assert schema is VisualLesson, (
+            "the agent generates the richer lesson; frames are derived"
+        )
+        return fake_lesson(title="Projected lesson")
 
     original = visual_agent.generate_structured
     visual_agent.generate_structured = _stub
@@ -2029,7 +2079,9 @@ def test_visual_agent_returns_the_unchanged_public_schema():
         visual_agent.generate_structured = original
 
     assert isinstance(result, VisualExplanation)
-    assert result is expected
+    assert result.visual_type == "array"
+    assert result.title == "Projected lesson"
+    assert len(result.steps) == 2, "one frame per scene"
     assert set(VisualExplanation.model_fields) == {
         "visual_type", "title", "description", "steps"
     }
@@ -2105,12 +2157,19 @@ def test_two_different_plans_produce_different_visual_instructions():
 
 
 def test_visual_validity_rules_are_stated():
+    """The rules moved from array frames to lesson scenes, and still hold.
+
+    Two assertions here used to check guidance about 'eliminated' and
+    'found'. Those states are gone from the generated vocabulary — they
+    describe a search rather than a visualization — so what replaces
+    them checks the rules that took their place.
+    """
     prompt = visual_prompt(ANALOGY_PLAN)
     assert "VISUAL VALIDITY RULES" in prompt
-    assert "Number the steps from 1 upward" in prompt
-    assert "still a valid candidate" in prompt
-    assert "only for an element the example actually locates" in prompt
-    assert "non-empty explanation" in prompt
+    assert "Order the scenes as the learner should meet them" in prompt
+    assert "Write at least two scenes" in prompt
+    assert "not just the ones that changed" in prompt
+    assert "Every scene needs both" in prompt
 
 
 # --------------------------------------------------------------------------

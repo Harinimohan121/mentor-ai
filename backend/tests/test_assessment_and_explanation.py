@@ -43,10 +43,13 @@ from app.models.learning import (
     ConceptExplanation,
     ConceptExplanationInvalid,
     LearningPlan,
+    LessonElement,
+    LessonScene,
     MAX_QUESTIONS,
     SubmittedAnswer,
     VisualElement,
     VisualExplanation,
+    VisualLesson,
     VisualStep,
     grade_submission,
     validate_assessment,
@@ -92,6 +95,35 @@ def visual(title="Stub visual"):
                 elements=[VisualElement(value="1", state="default")],
                 explanation="Stub step.",
             )
+        ],
+    )
+
+
+def lesson(title="Stub lesson"):
+    """What the visual agent produces now; visual() is its projection."""
+    return VisualLesson(
+        title=title,
+        introduction="A stub introduction to the stub lesson.",
+        scenes=[
+            LessonScene(
+                scene_id="setup",
+                purpose="setup",
+                elements=[LessonElement(id="cell_1", kind="array", value="1")],
+                caption="Stub caption.",
+                narration="A stub narration for the first scene.",
+            ),
+            LessonScene(
+                scene_id="step",
+                purpose="step",
+                elements=[
+                    LessonElement(
+                        id="cell_1", kind="array", value="1",
+                        state="highlighted",
+                    )
+                ],
+                caption="Stub caption two.",
+                narration="A stub narration for the second scene.",
+            ),
         ],
     )
 
@@ -207,10 +239,12 @@ def install_stubs(concept_name="Binary Search"):
               raise_difficulty_to=None):
         return plan()
 
+    # Stands in for create_visual_lesson: the orchestrator asks for the
+    # lesson and projects the frames itself.
     def _visual(c, p, explanation_style=None, target_misconception=None,
                 difficulty=None, adaptation_action=None):
         captured["visual_calls"] = captured.get("visual_calls", 0) + 1
-        return visual(f"generated for {adaptation_action}")
+        return lesson(f"generated for {adaptation_action}")
 
     def _assessment(c, p, v, explanation=None, concept_context=None):
         captured["assessment_explanation"] = explanation
@@ -229,7 +263,7 @@ def install_stubs(concept_name="Binary Search"):
     orchestrator.analyze_concept = _analyze
     orchestrator.create_concept_explanation = _explain
     orchestrator.create_learning_plan = _plan
-    orchestrator.create_visual_explanation = _visual
+    orchestrator.create_visual_lesson = _visual
     orchestrator.create_assessment = _assessment
     orchestrator.evaluate_assessment = _evaluate
     orchestrator.decide_adaptation = _adapt

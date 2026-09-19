@@ -31,7 +31,7 @@ from app.agents.assessment import create_assessment, evaluate_assessment
 from app.agents.concept_analysis import analyze_concept
 from app.agents.concept_explanation import create_concept_explanation
 from app.agents.learning_planner import create_learning_plan
-from app.agents.visual_explanation import create_visual_explanation
+from app.agents.visual_explanation import create_visual_lesson
 from app.models.learning import (
     AdaptationOutcome,
     AssessmentSubmission,
@@ -90,7 +90,16 @@ def build_learning_session(learner_id: str, prompt: str) -> LearningSession:
         learner_context=learner_context,
         concept_context=concept_context,
     )
-    visual_explanation = create_visual_explanation(concept, plan)
+    # The agent produces the full semantic lesson; the frames the
+    # frontend draws are projected from it rather than generated
+    # separately, so the two can never describe different teaching.
+    visual_lesson = create_visual_lesson(concept, plan)
+    visual_explanation = visual_lesson.for_frames()
+
+    # Deliberately the projection, not the lesson. The assessment prompt
+    # already carries the concept, the plan and the written explanation;
+    # adding the full scene graph would multiply its size for questions
+    # that are about the teaching, not about the diagram's structure.
     assessment = create_assessment(
         concept,
         plan,
@@ -108,6 +117,7 @@ def build_learning_session(learner_id: str, prompt: str) -> LearningSession:
         explanation=explanation,
         plan=plan,
         visual_explanation=visual_explanation,
+        visual_lesson=visual_lesson,
         assessment=assessment.for_learner(assessment_id),
         learner_context=learner_context,
         concept_context=concept_context,
@@ -183,6 +193,7 @@ def process_assessment_submission(
     #
     # Everything passed on comes from the decision untouched — the
     # orchestrator supplies no educational judgement of its own.
+    next_visual_lesson = None
     next_visual_explanation = None
 
     if decision.action == "increase_difficulty":
@@ -200,7 +211,7 @@ def process_assessment_submission(
             ),
             raise_difficulty_to=decision.difficulty,
         )
-        next_visual_explanation = create_visual_explanation(
+        next_visual_lesson = create_visual_lesson(
             concept,
             harder_plan,
             difficulty=decision.difficulty,
@@ -208,7 +219,7 @@ def process_assessment_submission(
         )
 
     elif decision.action == "re_explain":
-        next_visual_explanation = create_visual_explanation(
+        next_visual_lesson = create_visual_lesson(
             concept,
             plan,
             explanation_style=decision.new_explanation_style,
@@ -217,10 +228,16 @@ def process_assessment_submission(
             adaptation_action=decision.action,
         )
 
+    # Projected in one place for both branches, so the re-teaching path
+    # and the harder path cannot drift apart in how they are rendered.
+    if next_visual_lesson is not None:
+        next_visual_explanation = next_visual_lesson.for_frames()
+
     return AdaptationOutcome(
         review=review,
         result=result,
         decision=decision,
         learner=learner,
         next_visual_explanation=next_visual_explanation,
+        next_visual_lesson=next_visual_lesson,
     )

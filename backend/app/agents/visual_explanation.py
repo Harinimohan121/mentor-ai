@@ -1,71 +1,178 @@
-from app.models.learning import ConceptAnalysis, LearningPlan, VisualExplanation
+"""The Visual Explanation Agent: what does this concept look like?
+
+Produces a VisualLesson — a sequence of scenes describing what is on
+screen and what to say about it, semantically. It does not produce an
+image, a video, or any geometry: nothing here knows about pixels,
+colours, fonts or seconds, and the prompt says so explicitly, because a
+model asked for coordinates would invent different ones every run and
+could not be held to a layout it cannot see.
+
+create_visual_explanation() remains the public entry point the rest of
+the system calls. It now projects the lesson down to the older frame
+contract the frontend renders, so there is one generated artifact rather
+than two that drift.
+"""
+
+from app.models.learning import (
+    ConceptAnalysis,
+    LearningPlan,
+    VisualExplanation,
+    VisualLesson,
+    validate_visual_lesson,
+)
 from app.services.gemini import generate_structured
 
 SYSTEM_INSTRUCTION = (
     "You are the Visual Explanation Agent inside Mentor AI, a multi-agent "
-    "platform for adaptive visual learning. You receive a structured concept "
-    "analysis and a learning plan from earlier agents. Your job is not to "
-    "explain the concept in prose, and not to produce an image — it is to "
-    "design a step-by-step data visualization a frontend can render "
-    "interactively. Currently only visual_type 'array' is supported, so "
-    "represent the concept as a sequence of array states: each step is the "
-    "full array with every element's state set to default, highlighted, "
-    "eliminated, or found, plus a one-sentence explanation of what changed. "
-    "Follow the learning plan's step order. If the concept genuinely cannot "
-    "be represented as an array, still produce the closest reasonable array "
-    "analogy rather than refusing."
+    "platform for adaptive visual learning. You receive a structured "
+    "concept analysis and a learning plan from earlier agents. Your job is "
+    "not to explain the concept in prose, and not to produce an image — it "
+    "is to design a visual lesson: an ordered sequence of scenes, each "
+    "describing everything on screen at that moment and what should be "
+    "said about it.\n\n"
+    "Describe what things ARE, never where they are or what they look "
+    "like. You are writing for a renderer that decides layout, size, "
+    "colour, font and pacing for itself. Saying 'an array of six values "
+    "with the middle one highlighted' is your job; saying 'a blue "
+    "rectangle at x=421' is not, and would be discarded.\n\n"
+    "Follow the learning plan's order and intent. If the concept genuinely "
+    "resists visualization, still produce the closest honest "
+    "representation rather than refusing."
+)
+
+
+ELEMENT_VOCABULARY = (
+    "\n\nWHAT YOU CAN PUT ON SCREEN"
+    "\nEvery element has a kind. Use the one that says what the thing "
+    "actually is:"
+    "\n- array    a sequence of values shown in order, one box each"
+    "\n- text     a sentence or phrase standing on its own"
+    "\n- pointer  an indicator aimed at another element; set target_id"
+    "\n- label    a short name attached to something, e.g. 'low', 'head'"
+    "\n- group    a container holding other elements; they set parent_id"
+    "\n- arrow    a connection from one element to another; set target_id"
+    "\n- code     a line or short block of code"
+    "\n- stack    a last-in-first-out pile of values"
+    "\n- node     one vertex of a tree, graph or linked structure"
+    "\n\nEvery element also has a state:"
+    "\n- default      present, but not what the learner should look at"
+    "\n- highlighted  what the learner should look at right now"
+    "\n- active       taking part in what is happening in this scene"
+    "\n- muted        deliberately out of play for now"
+    "\n\nThese four are all there is. They are deliberately generic, so "
+    "the same vocabulary describes a search, a recursion, a sort, a stack "
+    "and a class diagram. Do not invent states such as 'eliminated', "
+    "'found', 'visited' or 'sorted' — say what you mean with the four "
+    "above and put the meaning into the caption and narration, which is "
+    "where the learner actually reads it."
+)
+
+IDENTITY_RULES = (
+    "\n\nELEMENT IDS — THE MOST IMPORTANT RULE HERE"
+    "\nEvery element needs an id, and an id names ONE thing for the whole "
+    "lesson."
+    "\n- When the same logical object appears in several scenes, give it "
+    "the SAME id every time. An array cell that is 'array_3' in scene 1 is "
+    "'array_3' in scene 4, even though its state has changed. This is how "
+    "the system knows to move and restyle that box rather than throw it "
+    "away and draw a new one — get it wrong and the lesson will not "
+    "animate, it will flicker."
+    "\n- Never reuse an id for a different thing. If 'mid' is a pointer, "
+    "it is a pointer in every scene it appears in; do not later use 'mid' "
+    "for a value or a label."
+    "\n- Within one scene, each id appears at most once."
+    "\n- Use ids that say what the thing is: 'array_0', 'low_pointer', "
+    "'recursion_frame_2', 'node_left'. Not 'e1', 'x', 'thing3'."
+    "\n- parent_id and target_id must name an element that exists in the "
+    "SAME scene. A pointer whose target is absent points at nothing."
+)
+
+SCENE_RULES = (
+    "\n\nVISUAL VALIDITY RULES"
+    "\n- Give each scene every element that should be on screen at that "
+    "moment, not just the ones that changed. A scene has to stand on its "
+    "own."
+    "\n- Order the scenes as the learner should meet them, and make each "
+    "one follow visibly from the one before."
+    "\n- Set each scene's purpose honestly: setup to establish the "
+    "starting picture, step to advance the procedure, contrast to show a "
+    "failing case beside a working one, result for the outcome, recap to "
+    "draw the idea together."
+    "\n- Write at least two scenes; a single picture is not a lesson. "
+    "Around four to seven is usually right — enough for each change to be "
+    "one idea, few enough to hold attention."
+    "\n- Keep elements in the same order between scenes unless the concept "
+    "itself reorders them."
+    "\n- Mark at most one or two scenes with emphasis 'key': the ones the "
+    "whole explanation turns on."
+    "\n- Keep the example small enough to take in at a glance."
+)
+
+CAPTION_AND_NARRATION = (
+    "\n\nCAPTION AND NARRATION ARE DIFFERENT THINGS"
+    "\nEvery scene needs both, and they must not be copies of each other."
+    "\n- caption is read on screen, at a glance, while looking at the "
+    "diagram. A phrase or one short sentence. 'The right half is out of "
+    "range.'"
+    "\n- narration is heard, not skimmed. Write the full teaching sentence "
+    "or two you would actually say out loud — what changed, and WHY it "
+    "changed. 'Because the target is smaller than the middle value, every "
+    "element to its right must also be too large, so that whole half can "
+    "be set aside.'"
+    "\n- The narration is where the teaching happens. If a learner "
+    "listened with their eyes shut, the narration alone should still "
+    "explain the concept."
+)
+
+RENDERER_BOUNDARY = (
+    "\n\nWHAT IS NOT YOURS TO DECIDE"
+    "\nA renderer turns this lesson into something watchable, and it owns "
+    "every presentation decision. Do not produce, mention or assume any "
+    "of the following — there are no fields for them and they would be "
+    "discarded:"
+    "\n- positions or coordinates of any kind: x, y, rows, columns, "
+    "pixels, percentages, 'on the left', 'at the top'"
+    "\n- sizes: width, height, spacing, margins, scale"
+    "\n- colours, fonts, font sizes, borders, opacity, z-order, themes"
+    "\n- timing: durations, seconds, milliseconds, start or end times, "
+    "frame rates, 'pause for two seconds', 'slowly'"
+    "\n- media settings: resolution, codec, bitrate, aspect ratio"
+    "\n- file paths, URLs, image names, storage keys"
+    "\n- animation mechanics: easing, fades, slides, transitions, tweens"
+    "\nDescribe the teaching. Everything above follows from it."
 )
 
 
 HOW_TO_IMPLEMENT_THE_PLAN = (
     "\n\nHOW TO IMPLEMENT THE PLAN VISUALLY"
     "\nLet the style and the ordered steps above shape the sequence. These "
-    "are illustrations of how common strategies translate into frames, not "
+    "are illustrations of how common strategies translate into scenes, not "
     "templates to copy:"
     "\n- If the plan opens with an analogy or real-world framing, open the "
     "visual there and then transition into the concept's own "
     "representation, rather than starting from abstract notation."
     "\n- If the plan calls for concrete examples, pick a small input where "
-    "every transition is visible, and make each frame show why the change "
+    "every transition is visible, and make each scene show why the change "
     "happened."
     "\n- If the plan walks through the procedure step by step, keep that "
-    "order and let each frame change visibly from the one before."
+    "order and let each scene change visibly from the one before."
     "\n- If the plan reviews a prerequisite, place it before the idea that "
     "depends on it and make the link explicit rather than assuming it."
     "\n- If the plan turns on a contrast or counterexample, make that "
     "comparison visible early: show the case that fails alongside the case "
     "that works, so the difference is what the learner sees."
     "\n- If the plan asks for simpler or more concrete treatment, use a "
-    "smaller example and fewer ideas per frame."
+    "smaller example and fewer ideas per scene."
     "\n- If the plan is application-focused or more demanding, use a less "
     "guided example and leave more of the reasoning to the learner instead "
     "of re-explaining the basics."
 )
 
-VISUAL_VALIDITY_RULES = (
-    "\n\nVISUAL VALIDITY RULES"
-    "\n- Number the steps from 1 upward with no gaps, in the order the "
-    "learner should work through them."
-    "\n- Every step needs a non-empty explanation of what changed and why."
-    "\n- Keep the elements in the same order between frames unless the "
-    "concept itself reorders them."
-    "\n- Use 'highlighted' only for what is being examined at that moment."
-    "\n- Use 'eliminated' only for elements the procedure has genuinely "
-    "ruled out. Never mark an element eliminated while it is still a valid "
-    "candidate."
-    "\n- Use 'found' only for an element the example actually locates, and "
-    "only once the steps have located it."
-    "\n- Each frame must follow logically from the previous one; do not "
-    "change states without the explanation accounting for it."
-    "\n- Keep the example small enough to take in at a glance, and prefer "
-    "a visible state change over a long sentence."
-)
-
 OUTPUT_BOUNDARY = (
     "\n\nOUTPUT REQUIREMENTS"
-    "\nThe learner reads this explanation. Do not infer or mention their "
-    "learning history, do not invent misconceptions they might hold, and "
-    "do not refer to internal application fields."
+    "\nThe learner reads and hears this explanation. Do not infer or "
+    "mention their learning history, do not invent misconceptions they "
+    "might hold, and do not refer to internal application fields."
 )
 
 
@@ -89,7 +196,7 @@ def _plan_for_prompt(plan: LearningPlan) -> str:
         f"\n- Intended instructional approach: {plan.explanation_style}"
         f"\n- Ordered teaching steps, to be followed in this order:\n{steps}"
         f"\n- Planning hint: the planner estimated {plan.estimated_steps} "
-        "steps. Use more or fewer visual frames where that serves clarity "
+        "steps. Use more or fewer scenes where that serves clarity "
         "— the plan's intent matters more than the count."
     )
 
@@ -131,12 +238,12 @@ def _adaptation_block(
     if target_misconception:
         block += (
             "\n- Specifically correct this misconception, making the "
-            f"steps confront it head on: {target_misconception}"
+            f"scenes confront it head on: {target_misconception}"
         )
     if explanation_style:
         block += f"\n- Use this explanation style instead: {explanation_style}"
     if difficulty:
-        block += f"\n- Pitch the steps at this difficulty: {difficulty}"
+        block += f"\n- Pitch the scenes at this difficulty: {difficulty}"
 
     block += (
         "\n\nThese instructions come from the Adaptation Agent, which chose "
@@ -148,15 +255,15 @@ def _adaptation_block(
     return block
 
 
-def create_visual_explanation(
+def create_visual_lesson(
     concept: ConceptAnalysis,
     plan: LearningPlan,
     explanation_style: str | None = None,
     target_misconception: str | None = None,
     difficulty: str | None = None,
     adaptation_action: str | None = None,
-) -> VisualExplanation:
-    """Ask Gemini to turn a ConceptAnalysis + LearningPlan into a step-by-step visual.
+) -> VisualLesson:
+    """Ask Gemini to turn a ConceptAnalysis + LearningPlan into a visual lesson.
 
     The LearningPlan is the teaching strategy, already chosen from learner
     evidence by the Planner. This agent implements it and makes no second
@@ -168,16 +275,23 @@ def create_visual_explanation(
     the one case where teaching direction arrives from somewhere other
     than the plan. `adaptation_action` says which decision they came from,
     because re_explain and increase_difficulty mean opposite things about
-    how the learner performed. Omitting them — as /learn does — leaves the
-    prompt to the plan alone.
+    how the learner performed. Omitting them — as a first lesson does —
+    leaves the prompt to the plan alone.
+
+    The lesson is validated before being returned, so a lesson with
+    dangling references or blank narration fails here rather than
+    reaching a renderer.
     """
     prompt = (
-        "Design a step-by-step array visualization that carries out the "
-        "learning plan below.\n\n"
+        "Design a visual lesson that carries out the learning plan below.\n\n"
         f"CONCEPT INFORMATION\n{concept.for_prompt()}"
         + _plan_for_prompt(plan)
+        + ELEMENT_VOCABULARY
+        + IDENTITY_RULES
+        + CAPTION_AND_NARRATION
         + HOW_TO_IMPLEMENT_THE_PLAN
-        + VISUAL_VALIDITY_RULES
+        + SCENE_RULES
+        + RENDERER_BOUNDARY
         + OUTPUT_BOUNDARY
     )
 
@@ -187,8 +301,38 @@ def create_visual_explanation(
             difficulty,
         )
 
-    return generate_structured(
+    lesson = generate_structured(
         prompt=prompt,
-        schema=VisualExplanation,
+        schema=VisualLesson,
         system_instruction=SYSTEM_INSTRUCTION,
     )
+    return validate_visual_lesson(lesson)
+
+
+def create_visual_explanation(
+    concept: ConceptAnalysis,
+    plan: LearningPlan,
+    explanation_style: str | None = None,
+    target_misconception: str | None = None,
+    difficulty: str | None = None,
+    adaptation_action: str | None = None,
+) -> VisualExplanation:
+    """The frames the current frontend renders, for callers that want only those.
+
+    Unchanged signature and return type: everything that called this
+    before still gets exactly what it got before. What changed is where
+    the frames come from — the agent now generates the richer lesson and
+    this projects it down, so the two descriptions cannot disagree.
+
+    Callers that will eventually feed a renderer should use
+    create_visual_lesson() and project themselves, so the lesson is not
+    generated and then thrown away.
+    """
+    return create_visual_lesson(
+        concept,
+        plan,
+        explanation_style=explanation_style,
+        target_misconception=target_misconception,
+        difficulty=difficulty,
+        adaptation_action=adaptation_action,
+    ).for_frames()

@@ -257,6 +257,365 @@ class VisualExplanation(BaseModel):
 
 
 # --------------------------------------------------------------------------
+# the visual lesson
+#
+# The richer, concept-independent description of the same teaching. This
+# is what the Visual Explanation Agent now produces; VisualExplanation
+# above is derived from it by VisualLesson.for_frames().
+#
+# Why both exist: the models above are a picture of one array, which is
+# all the current frontend can draw and all the current prompts need.
+# This section describes a lesson semantically — what things are, not
+# what they look like — which is what a renderer will eventually need to
+# turn into video. Keeping the small one as a projection of the big one
+# means there is one source of truth rather than two that drift.
+# --------------------------------------------------------------------------
+
+ElementKind = Literal[
+    "array",
+    "text",
+    "pointer",
+    "label",
+    "group",
+    "arrow",
+    "code",
+    "stack",
+    "node",
+]
+
+# The lesson vocabulary, deliberately concept-independent.
+#
+# Not to be confused with VisualElement.state above, which is the older,
+# narrower set the frontend understands and which keeps the
+# search-flavoured 'eliminated' and 'found'. Those two describe what
+# happens in a search, not what happens in a visualization, so they have
+# no place in a vocabulary that also has to serve recursion, sorting,
+# stacks, trees and code execution. Mapping between the two is the
+# projection's job and happens in exactly one place.
+VisualState = Literal[
+    "default",
+    "highlighted",
+    "active",
+    "muted",
+]
+
+
+class LessonElement(BaseModel):
+    """One thing on screen, described by what it IS rather than where it is.
+
+    Deliberately carries no geometry. A renderer decides position, size,
+    colour and font from `kind`; an agent asked for coordinates would
+    invent different ones every run and could not be held to a layout it
+    cannot see.
+    """
+
+    id: str = Field(
+        description=(
+            "Stable semantic identity, e.g. 'array_3' or 'mid_pointer'. "
+            "The SAME logical object keeps the SAME id in every scene it "
+            "appears in — that is how a renderer knows to move a thing "
+            "rather than replace it. Two different things never share an id."
+        )
+    )
+    kind: ElementKind = Field(
+        description="What sort of thing this is, semantically"
+    )
+    value: str = Field(
+        description="What it holds or says, e.g. '42', 'low', 'return n * f(n-1)'"
+    )
+    state: VisualState = Field(
+        default="default",
+        description=(
+            "default = present but not the focus, highlighted = what the "
+            "learner should look at now, active = taking part in what is "
+            "happening now, muted = deliberately out of play"
+        ),
+    )
+    parent_id: str | None = Field(
+        default=None,
+        description=(
+            "The id of the element that contains this one — how a group, "
+            "stack or node gets its structure. Null for a top-level element."
+        ),
+    )
+    target_id: str | None = Field(
+        default=None,
+        description=(
+            "The id of the element this one points AT, for a pointer or an "
+            "arrow. Null for everything else."
+        ),
+    )
+
+
+class LessonScene(BaseModel):
+    """One semantic teaching state: the whole picture, plus what to say.
+
+    A scene is a state of the explanation, NOT a slot on a video
+    timeline. It carries no duration: how long it should be on screen
+    follows from how long its narration takes to say, which is a
+    renderer's question and not something a language model can answer.
+    """
+
+    scene_id: str = Field(
+        description="Stable identity for this scene, e.g. 'compare_middle'"
+    )
+    purpose: Literal["setup", "step", "contrast", "result", "recap"] = Field(
+        description=(
+            "What this scene is for: setup = establish the starting "
+            "picture, step = advance the procedure, contrast = show a case "
+            "that fails beside one that works, result = the outcome, "
+            "recap = draw the idea together"
+        )
+    )
+    elements: list[LessonElement] = Field(
+        description=(
+            "The COMPLETE picture at this moment, in display order — not "
+            "the difference from the previous scene. A scene has to stand "
+            "on its own so nothing has to replay the lesson to draw it."
+        )
+    )
+    caption: str = Field(
+        description=(
+            "Short text shown on screen, a phrase or one brief sentence. "
+            "This is read at a glance while looking at the diagram."
+        )
+    )
+    narration: str = Field(
+        description=(
+            "The full spoken teaching sentence or two for this scene. "
+            "Written to be heard, not skimmed, so it can be longer and "
+            "more explanatory than the caption. Never a copy of it."
+        )
+    )
+    emphasis: Literal["normal", "key"] = Field(
+        default="normal",
+        description=(
+            "'key' marks a scene the whole explanation turns on, so a "
+            "renderer can give it more room. Use it sparingly."
+        ),
+    )
+
+
+class VisualLesson(BaseModel):
+    """A complete visual explanation described semantically, scene by scene.
+
+    Output of the Visual Explanation Agent. Carries no timing, no
+    geometry and no media settings: everything here is about what is
+    being taught and what is on screen, and everything about how that
+    becomes pixels or seconds belongs to a renderer that does not exist
+    yet.
+    """
+
+    title: str = Field(description="What this visual lesson is called")
+    introduction: str = Field(
+        description=(
+            "One or two sentences orienting the learner before the first "
+            "scene: what they are about to watch and what to look for."
+        )
+    )
+    scenes: list[LessonScene] = Field(
+        description="The teaching states, in the order the learner meets them"
+    )
+
+    def for_frames(self) -> VisualExplanation:
+        """Project down to the older contract the frontend renders today.
+
+        Deterministic and pure: it builds new objects, reads nothing
+        outside `self`, mutates nothing, and the same lesson always
+        projects to the same frames.
+
+        One scene becomes one frame, numbered from 1 in scene order.
+
+        Which elements are drawn: the scene's `array` elements, in order.
+        A frame is a row of boxes and that is what an array is, so
+        anything else — a pointer, a label, a code block — has no
+        faithful place in it and is left out rather than drawn as
+        something it is not.
+
+        The fallback: a scene with NO array elements would otherwise
+        project to an empty frame, so instead every element in the scene
+        is drawn as a box holding its `value`. That is a plain textual
+        stand-in, not a real rendering — a long `text` element will look
+        cramped in a box meant for '42'. It exists so a lesson about a
+        tree or a stack still produces something structurally valid for
+        the current frontend instead of a blank stage. Doing this
+        properly is the renderer's job in a later phase.
+        """
+        steps: list[VisualStep] = []
+
+        for number, scene in enumerate(self.scenes, 1):
+            drawable = [
+                element for element in scene.elements if element.kind == "array"
+            ]
+            if not drawable:
+                drawable = list(scene.elements)
+
+            steps.append(
+                VisualStep(
+                    step=number,
+                    elements=[
+                        VisualElement(
+                            value=element.value,
+                            state=PROJECTED_STATE[element.state],
+                        )
+                        for element in drawable
+                    ],
+                    # Validation requires a caption, so the fallback is
+                    # unreachable through the normal path; it is here so
+                    # projecting an unvalidated lesson still yields a
+                    # frame with something written on it.
+                    explanation=scene.caption.strip() or scene.narration,
+                )
+            )
+
+        return VisualExplanation(
+            visual_type="array",
+            title=self.title,
+            description=self.introduction,
+            steps=steps,
+        )
+
+
+# How the lesson vocabulary collapses into the four states the frontend
+# knows. Two of those four — 'eliminated' and 'found' — are search-
+# specific and are deliberately never produced here: a generic lesson has
+# no way to know that muting an element means it was ruled out rather
+# than merely set aside, and asserting it would be inventing meaning.
+#
+#   default     -> default        unchanged
+#   highlighted -> highlighted    unchanged
+#   active      -> highlighted    the nearest thing the old set can say
+#   muted       -> default        'de-emphasised' has no older equivalent,
+#                                 and 'eliminated' would overstate it
+PROJECTED_STATE: dict[str, str] = {
+    "default": "default",
+    "highlighted": "highlighted",
+    "active": "highlighted",
+    "muted": "default",
+}
+
+
+class VisualLessonInvalid(ValueError):
+    """A VisualLesson violated its contract and must not be used."""
+
+
+# Below this, a lesson is a single picture with narration rather than a
+# sequence, and there is nothing for a renderer to animate between.
+_MIN_SCENES = 2
+
+
+def validate_visual_lesson(lesson: VisualLesson) -> VisualLesson:
+    """Check a lesson is structurally sound before anything builds on it.
+
+    Structural only, and deliberately concept-independent. There is no
+    rule here about which state may follow which, because any such rule
+    would encode one algorithm's shape: 'nothing is found before
+    something is highlighted' is true of a search and meaningless for a
+    stack, a recursion trace or a class diagram. What is checked is what
+    holds for every subject — that ids identify things, that references
+    resolve, and that nothing is blank.
+
+    Raises rather than repairing, like every other validator here. A
+    lesson with a dangling parent_id is a lesson the agent got wrong, and
+    quietly dropping the reference would hide that behind a diagram that
+    silently lost its structure.
+
+    Returns the same object, so callers can wrap the call site.
+    """
+    if not lesson.title.strip():
+        raise VisualLessonInvalid("title must not be empty")
+    if not lesson.introduction.strip():
+        raise VisualLessonInvalid("introduction must not be empty")
+    if len(lesson.scenes) < _MIN_SCENES:
+        raise VisualLessonInvalid(
+            f"lesson has {len(lesson.scenes)} scenes; at least "
+            f"{_MIN_SCENES} are needed for there to be a sequence"
+        )
+
+    seen_scene_ids: set[str] = set()
+
+    # An id names one thing for the whole lesson, so the same id
+    # reappearing in a later scene is the SAME element — that recurrence
+    # is the entire point, and it is what lets a renderer move a box
+    # instead of destroying and recreating it. What must not happen is
+    # one id standing for two different things, which is caught by
+    # holding each id to the kind it was first used with.
+    kind_of_id: dict[str, str] = {}
+    first_seen_in: dict[str, str] = {}
+
+    for position, scene in enumerate(lesson.scenes, 1):
+        where = f"scene {position}"
+
+        if not scene.scene_id.strip():
+            raise VisualLessonInvalid(f"{where} has a blank scene_id")
+        if scene.scene_id in seen_scene_ids:
+            raise VisualLessonInvalid(
+                f"{where} repeats scene_id {scene.scene_id!r}; a scene id "
+                "must name one scene"
+            )
+        seen_scene_ids.add(scene.scene_id)
+
+        if not scene.caption.strip():
+            raise VisualLessonInvalid(f"{where} has a blank caption")
+        if not scene.narration.strip():
+            raise VisualLessonInvalid(f"{where} has a blank narration")
+        if not scene.elements:
+            raise VisualLessonInvalid(
+                f"{where} has no elements; there would be nothing to show"
+            )
+
+        ids_here: set[str] = set()
+        for index, element in enumerate(scene.elements):
+            at = f"{where} element {index}"
+
+            if not element.id.strip():
+                raise VisualLessonInvalid(f"{at} has a blank id")
+            if element.id in ids_here:
+                raise VisualLessonInvalid(
+                    f"{at} repeats id {element.id!r} within the same scene; "
+                    "a reference to it could not be resolved"
+                )
+            ids_here.add(element.id)
+
+            if not element.value.strip():
+                raise VisualLessonInvalid(
+                    f"{at} ({element.id!r}) has a blank value"
+                )
+
+            known_kind = kind_of_id.get(element.id)
+            if known_kind is not None and known_kind != element.kind:
+                raise VisualLessonInvalid(
+                    f"{at} uses id {element.id!r} for a {element.kind!r}, "
+                    f"but {first_seen_in[element.id]} used it for a "
+                    f"{known_kind!r}; one id must name one thing"
+                )
+            kind_of_id[element.id] = element.kind
+            first_seen_in.setdefault(element.id, where)
+
+        # Resolved after the whole scene is read, so an element may refer
+        # to one declared after it.
+        for index, element in enumerate(scene.elements):
+            at = f"{where} element {index} ({element.id!r})"
+
+            if element.parent_id is not None:
+                if element.parent_id == element.id:
+                    raise VisualLessonInvalid(f"{at} is its own parent")
+                if element.parent_id not in ids_here:
+                    raise VisualLessonInvalid(
+                        f"{at} has parent_id {element.parent_id!r}, which is "
+                        f"not in {where}"
+                    )
+
+            if element.target_id is not None and element.target_id not in ids_here:
+                raise VisualLessonInvalid(
+                    f"{at} has target_id {element.target_id!r}, which is not "
+                    f"in {where}"
+                )
+
+    return lesson
+
+
+# --------------------------------------------------------------------------
 # assessment
 # --------------------------------------------------------------------------
 
@@ -853,8 +1212,18 @@ class LearningSession(BaseModel):
     visual_explanation: VisualExplanation = Field(
         description=(
             "The step-by-step animation of the same concept — what Visual "
-            "mode plays."
+            "mode plays. Projected from visual_lesson below, never "
+            "generated separately."
         )
+    )
+    visual_lesson: VisualLesson | None = Field(
+        default=None,
+        description=(
+            "The full semantic lesson the frames were projected from. "
+            "Carried so a later renderer has the richer description to "
+            "work from; nothing renders it yet, and the frontend ignores "
+            "it. Optional so the contract stays additive."
+        ),
     )
     assessment: LearnerAssessment = Field(
         description=(
@@ -912,5 +1281,13 @@ class AdaptationOutcome(BaseModel):
             "increase_difficulty. Never the previous explanation reused. "
             "Null for move_to_next and reassess, which call for no new "
             "lesson on this concept."
+        ),
+    )
+    next_visual_lesson: VisualLesson | None = Field(
+        default=None,
+        description=(
+            "The semantic lesson next_visual_explanation was projected "
+            "from, carried for the same reason it is on LearningSession. "
+            "Null whenever next_visual_explanation is."
         ),
     )

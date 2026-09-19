@@ -78,9 +78,10 @@ cd backend
 .venv/Scripts/python tests/test_learner_context.py
 .venv/Scripts/python tests/test_learner_model.py
 .venv/Scripts/python tests/test_assessment_and_explanation.py
+.venv/Scripts/python tests/test_visual_lesson.py
 ```
 
-236 tests, none of which call Gemini — the agents are stubbed, so the suite is
+308 tests, none of which call Gemini — the agents are stubbed, so the suite is
 free to run and safe to repeat.
 
 ```bash
