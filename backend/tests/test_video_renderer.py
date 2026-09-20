@@ -35,16 +35,25 @@ from app.models.learning import (
 from app.services import video_renderer
 from app.services.video_layout import (
     Box,
+    DRAW_ORDER,
     SUPPORTED_KINDS,
     UnsupportedElementKind,
     VideoRenderConfig,
     build_timeline,
+    code_lines,
     diff_scenes,
+    interpolate_placed,
     layout_array,
+    layout_code,
+    layout_group,
     layout_label,
     layout_lesson,
+    layout_nodes,
     layout_pointer,
     layout_scene,
+    layout_stack,
+    lerp,
+    lerp_box,
     scene_duration,
     total_duration,
 )
@@ -52,6 +61,7 @@ from app.services.video_renderer import (
     RenderError,
     default_output_path,
     frame_count,
+    interpolate_style,
     iter_frames,
     render_scene_frame,
     render_transition_frame,
@@ -89,9 +99,10 @@ TINY = VideoRenderConfig(
 # --------------------------------------------------------------------------
 
 def element(id="array_0", kind="array", value="4", state="default",
-            target_id=None):
+            target_id=None, parent_id=None):
     return LessonElement(
-        id=id, kind=kind, value=value, state=state, target_id=target_id
+        id=id, kind=kind, value=value, state=state,
+        target_id=target_id, parent_id=parent_id,
     )
 
 
@@ -384,6 +395,68 @@ def test_label_and_pointer_layout_helpers_agree_with_their_target():
         assert box.y == target.bottom + CONFIG.attachment_gap
 
 
+def test_an_arrow_is_anchored_beneath_its_target():
+    """Locally, not from a distant row — a long diagonal crosses things."""
+    laid = layout_scene(scene(elements=[
+        element(id="n1", kind="node", value="A"),
+        element(id="to", kind="arrow", value="next", target_id="n1"),
+    ]), CONFIG)
+    placed = laid.by_id()
+    arrow, target = placed["to"], placed["n1"]
+
+    assert arrow.target_box == target.box
+    assert arrow.box.center_x == target.box.center_x
+    assert arrow.box.y > target.box.bottom
+    # close underneath, not halfway down the stage
+    assert arrow.box.y - target.box.bottom < 2 * CONFIG.attached_height + (
+        2 * CONFIG.attachment_gap
+    )
+
+
+def test_an_arrow_does_not_cross_the_whole_stage():
+    """The regression this replaced: a stack sat under the arrow's path."""
+    laid = layout_scene(scene(elements=[
+        element(id="n1", kind="node", value="A"),
+        element(id="s1", kind="stack", value="push 1"),
+        element(id="to", kind="arrow", value="next", target_id="n1"),
+    ]), CONFIG)
+    placed = laid.by_id()
+    span = placed["to"].box.bottom - placed["n1"].box.y
+    assert span < CONFIG.height // 3, (
+        f"the arrow spans {span}px, which will cross other content"
+    )
+
+
+def test_an_annotated_band_reserves_room_beneath_itself():
+    """An arrow on the nodes must not land on top of the stack below."""
+    laid = layout_scene(scene(elements=[
+        element(id="n1", kind="node", value="A"),
+        element(id="s1", kind="stack", value="push 1"),
+        element(id="to", kind="arrow", value="next", target_id="n1"),
+    ]), CONFIG)
+    placed = laid.by_id()
+    assert placed["to"].box.bottom <= placed["s1"].box.y, (
+        "the arrow overlaps the band below it"
+    )
+
+
+def test_an_unannotated_band_reserves_nothing():
+    """The gap appears only where something actually hangs down."""
+    with_arrow = layout_scene(scene(elements=[
+        element(id="n1", kind="node", value="A"),
+        element(id="s1", kind="stack", value="push 1"),
+        element(id="to", kind="arrow", value="next", target_id="n1"),
+    ]), CONFIG).by_id()
+    without = layout_scene(scene(elements=[
+        element(id="n1", kind="node", value="A"),
+        element(id="s1", kind="stack", value="push 1"),
+    ]), CONFIG).by_id()
+
+    gap_with = with_arrow["s1"].box.y - with_arrow["n1"].box.bottom
+    gap_without = without["s1"].box.y - without["n1"].box.bottom
+    assert gap_with > gap_without
+
+
 def test_text_elements_stack_without_overlapping():
     laid = layout_scene(scene(elements=[
         element(id="t1", kind="text", value="First line of teaching."),
@@ -431,51 +504,85 @@ def test_layout_carries_value_state_and_caption_through_unchanged():
 # supported and unsupported kinds
 # --------------------------------------------------------------------------
 
-def test_exactly_the_five_phase_2a_kinds_are_supported():
-    assert SUPPORTED_KINDS == frozenset(
-        {"array", "text", "pointer", "label", "arrow"}
-    )
+def test_every_kind_in_the_contract_is_now_supported():
+    """Phase 2B closes the gap: the four deferred kinds now render."""
+    from typing import get_args
+    from app.models.learning import ElementKind
+
+    assert SUPPORTED_KINDS == frozenset(get_args(ElementKind))
+    for kind in ("group", "code", "stack", "node"):
+        assert kind in SUPPORTED_KINDS
 
 
 def test_each_supported_kind_lays_out():
     for kind in sorted(SUPPORTED_KINDS):
         elements = [element(id="anchor", value="4")]
         if kind != "array":
+            attaches = kind in ("pointer", "label", "arrow")
             elements.append(
                 element(id="subject", kind=kind, value="v",
-                        target_id="anchor" if kind != "text" else None)
+                        target_id="anchor" if attaches else None)
             )
         laid = layout_scene(scene(elements=elements), CONFIG)
         assert len(laid.elements) == len(elements), kind
 
 
-def test_each_unsupported_kind_fails_loudly():
-    """§22 — never a silently wrong picture."""
-    for kind in ("group", "code", "stack", "node"):
-        rejects(
-            lambda k=kind: layout_scene(
-                scene(elements=[element(id="x", kind=k, value="v")]), CONFIG
-            ),
-            UnsupportedElementKind, "cannot draw yet",
-        )
+def unknown_kind_element(id="x", value="v"):
+    """An element whose kind is outside the contract entirely.
+
+    model_construct skips validation, which is the only way to build one:
+    ElementKind is a closed Literal, so this cannot arrive from a lesson
+    that parsed. It stands in for a future kind added to the contract
+    before the renderer learns to draw it — the case the refusal exists
+    for, now that all nine current kinds are implemented.
+    """
+    return LessonElement.model_construct(
+        id=id, kind="hologram", value=value, state="default",
+        parent_id=None, target_id=None,
+    )
+
+
+def test_a_kind_with_no_geometry_fails_loudly():
+    """§19 — never a silently wrong picture."""
+    rejects(
+        lambda: layout_scene(scene(elements=[unknown_kind_element()]), CONFIG),
+        UnsupportedElementKind, "cannot draw yet",
+    )
 
 
 def test_an_unsupported_kind_names_itself_and_the_alternatives():
     try:
-        layout_scene(scene(elements=[element(id="x", kind="stack", value="v")]),
-                     CONFIG)
+        layout_scene(scene(elements=[unknown_kind_element()]), CONFIG)
     except UnsupportedElementKind as exc:
         message = str(exc)
-        assert "'stack'" in message
+        assert "'hologram'" in message
         assert "'array'" in message, "the error should say what IS supported"
     else:
         raise AssertionError("expected a refusal")
 
 
+def test_a_kind_with_no_drawer_is_refused_at_the_dispatch_point_too():
+    """Belt and braces: layout guards it, and so does the registry."""
+    from app.services.video_renderer import DRAWERS, _draw_element
+
+    assert set(DRAWERS) == set(SUPPORTED_KINDS), (
+        "every kind layout accepts must have a drawer"
+    )
+
+    from PIL import Image, ImageDraw
+    from app.services.video_layout import PlacedElement
+
+    rogue = PlacedElement(id="x", kind="hologram", value="v", state="default",
+                          box=Box(0, 0, 10, 10))
+    canvas = ImageDraw.Draw(Image.new("RGBA", (40, 40)))
+    rejects(lambda: _draw_element(canvas, rogue, CONFIG, 1.0),
+            UnsupportedElementKind, "no drawer")
+
+
 def test_an_unsupported_kind_is_caught_before_any_encoding():
     built = lesson(scenes=[
         scene(scene_id="s1"),
-        scene(scene_id="s2", elements=[element(id="n", kind="node", value="v")]),
+        scene(scene_id="s2", elements=[unknown_kind_element(id="n")]),
     ])
     with tempfile.TemporaryDirectory() as directory:
         target = Path(directory) / "never-written.mp4"
@@ -881,6 +988,457 @@ def test_the_frontend_is_untouched_by_this_phase():
         text = path.read_text(encoding="utf-8")
         assert "mp4" not in text.lower(), path.name
         assert "VisualLesson" not in text, path.name
+
+
+# --------------------------------------------------------------------------
+# Phase 2B — the four new primitives
+# --------------------------------------------------------------------------
+
+def one_of(kind, **kwargs):
+    """A scene holding a single element of `kind`, laid out."""
+    return layout_scene(
+        scene(elements=[element(id="subject", kind=kind, **kwargs)]), CONFIG
+    ).by_id()["subject"]
+
+
+def test_a_node_is_laid_out_as_a_circle():
+    placed = one_of("node", value="10")
+    assert placed.box.width == CONFIG.node_diameter
+    assert placed.box.width == placed.box.height, "a circle, not a cell"
+
+
+def test_nodes_form_a_centred_row():
+    boxes = layout_nodes(3, CONFIG, top=200)
+    assert len(boxes) == 3
+    gaps = {boxes[i + 1].x - boxes[i].right for i in range(2)}
+    assert gaps == {CONFIG.node_gap}
+    assert abs(boxes[0].x - (CONFIG.width - boxes[-1].right)) <= 1
+
+
+def test_a_node_may_link_to_another_node():
+    laid = layout_scene(scene(elements=[
+        element(id="n1", kind="node", value="A"),
+        element(id="n2", kind="node", value="B", target_id="n1"),
+    ]), CONFIG)
+    assert laid.by_id()["n2"].target_box == laid.by_id()["n1"].box
+
+
+def test_a_stack_piles_vertically_with_the_first_item_at_the_bottom():
+    boxes = layout_stack(3, CONFIG, top=200)
+    assert len(boxes) == 3
+    assert boxes[0].y > boxes[1].y > boxes[2].y, "a stack grows upward"
+    assert {b.x for b in boxes} == {boxes[0].x}, "one column"
+    assert {b.width for b in boxes} == {CONFIG.stack_item_width}
+
+
+def test_stack_items_do_not_overlap():
+    boxes = sorted(layout_stack(4, CONFIG, top=200), key=lambda b: b.y)
+    for upper, lower in zip(boxes, boxes[1:]):
+        assert lower.y >= upper.bottom
+
+
+def test_a_code_block_is_sized_by_its_line_count():
+    one = layout_code("a = 1", CONFIG, top=100)
+    three = layout_code("a = 1\nb = 2\nc = 3", CONFIG, top=100)
+    assert three.height > one.height
+    assert one.width == three.width, "width is fixed, height follows content"
+
+
+def test_code_line_breaks_are_preserved():
+    assert code_lines("a = 1\nb = 2", CONFIG) == ["a = 1", "b = 2"]
+    assert code_lines("a\r\nb\rc", CONFIG) == ["a", "b", "c"]
+
+
+def test_long_code_is_clipped_rather_than_raising():
+    value = "\n".join(f"line {n}" for n in range(200))
+    lines = code_lines(value, CONFIG)
+    assert len(lines) == CONFIG.code_max_lines
+    assert "more lines" in lines[-1], "the clip is visible, not silent"
+
+
+def test_a_code_block_renders_without_a_monospace_font_installed():
+    """The fallback chain must never leave code undrawable."""
+    from app.services.video_renderer import _mono_font
+
+    assert _mono_font(CONFIG.code_size) is not None
+    placed = one_of("code", value="def f(n):\n    return n")
+    assert render_scene_frame("T", layout_scene(scene(elements=[
+        element(id="subject", kind="code", value="def f(n):\n    return n"),
+    ]), CONFIG), CONFIG).size == (CONFIG.width, CONFIG.height)
+    assert placed.box.height > 0
+
+
+def test_a_group_is_sized_from_the_children_that_claim_it():
+    laid = layout_scene(scene(elements=[
+        element(id="range", kind="group", value="Search Range"),
+        element(id="c1", value="4", parent_id="range"),
+        element(id="c2", value="7", parent_id="range"),
+    ]), CONFIG)
+    placed = laid.by_id()
+    group, c1, c2 = placed["range"], placed["c1"], placed["c2"]
+
+    assert group.box.x < c1.box.x, "the group surrounds its children"
+    assert group.box.right > c2.box.right
+    assert group.box.y < c1.box.y
+    assert group.box.bottom > c1.box.bottom
+
+
+def test_a_group_ignores_elements_that_did_not_claim_it():
+    laid = layout_scene(scene(elements=[
+        element(id="range", kind="group", value="Range"),
+        element(id="inside", value="4", parent_id="range"),
+        element(id="outside", value="99"),
+    ]), CONFIG)
+    placed = laid.by_id()
+    # The group hugs 'inside' only, so it cannot span the whole row.
+    assert placed["range"].box.width < CONFIG.width - 2 * CONFIG.margin
+
+
+def test_a_group_with_no_children_still_gets_a_box():
+    """Valid: a lesson may name a region before anything is in it."""
+    placed = one_of("group", value="Empty Region")
+    assert placed.box.width > 0 and placed.box.height > 0
+
+
+def test_groups_are_drawn_behind_and_annotations_in_front():
+    assert DRAW_ORDER["group"] < DRAW_ORDER["array"]
+    assert DRAW_ORDER["pointer"] > DRAW_ORDER["array"]
+    assert DRAW_ORDER["label"] > DRAW_ORDER["node"]
+
+
+def test_each_new_primitive_reaches_the_pixels():
+    """Each one draws something different from an empty stage."""
+    blank = render_scene_frame(
+        "T", layout_scene(scene(elements=[element(id="a", value="1")]), CONFIG),
+        CONFIG,
+    ).tobytes()
+
+    seen = {blank}
+    for kind, value in (("node", "10"), ("stack", "30"),
+                        ("code", "x = 1"), ("group", "Region")):
+        frame = render_scene_frame("T", layout_scene(scene(elements=[
+            element(id="a", value="1"),
+            element(id="subject", kind=kind, value=value,
+                    parent_id="a" if kind == "group" else None),
+        ]), CONFIG), CONFIG).tobytes()
+        assert frame not in seen, f"{kind} drew nothing distinguishable"
+        seen.add(frame)
+
+
+def test_a_scene_mixing_every_primitive_lays_out_and_renders():
+    laid = layout_scene(scene(elements=[
+        element(id="cell", kind="array", value="4"),
+        element(id="n1", kind="node", value="A"),
+        element(id="s1", kind="stack", value="push 30"),
+        element(id="src", kind="code", value="mid = (lo + hi) // 2"),
+        element(id="note", kind="text", value="A sentence of teaching."),
+        element(id="ptr", kind="pointer", value="mid", target_id="cell"),
+        element(id="lbl", kind="label", value="lo", target_id="n1"),
+        element(id="arw", kind="arrow", value="to", target_id="n1"),
+        element(id="grp", kind="group", value="Region"),
+    ]), CONFIG)
+    assert len(laid.elements) == 9
+    frame = render_scene_frame("Everything", laid, CONFIG)
+    assert frame.size == (CONFIG.width, CONFIG.height)
+
+
+# --------------------------------------------------------------------------
+# Phase 2C — persistent elements move
+# --------------------------------------------------------------------------
+
+def moving_lesson():
+    """node_a shifts left because three more nodes join the row.
+
+    Four rather than two, so the distance travelled is comfortably
+    larger than a node's own radius. With a short hop the circle still
+    overlaps where it began, and a test for "no ghost at the start"
+    could not tell a move from a dissolve.
+    """
+    return lesson(scenes=[
+        scene(scene_id="one", elements=[
+            element(id="node_a", kind="node", value="A"),
+        ]),
+        scene(scene_id="two", elements=[
+            element(id="node_a", kind="node", value="A"),
+            element(id="node_b", kind="node", value="B"),
+            element(id="node_c", kind="node", value="C"),
+            element(id="node_d", kind="node", value="D"),
+        ]),
+    ])
+
+
+def test_a_persistent_element_actually_changes_position():
+    laid = layout_lesson(moving_lesson(), CONFIG)
+    start = laid[0].by_id()["node_a"].box
+    end = laid[1].by_id()["node_a"].box
+    assert start.x != end.x, "the layout must genuinely move it"
+
+
+def test_intermediate_geometry_lies_between_the_two_placements():
+    laid = layout_lesson(moving_lesson(), CONFIG)
+    start = laid[0].by_id()["node_a"]
+    end = laid[1].by_id()["node_a"]
+
+    midpoint = interpolate_placed(start, end, 0.5)
+    low, high = sorted((start.box.x, end.box.x))
+    assert low < midpoint.box.x < high, "halfway is between, not at an end"
+
+    assert interpolate_placed(start, end, 0.0).box == start.box
+    assert interpolate_placed(start, end, 1.0).box == end.box
+
+
+def test_interpolation_is_monotonic_along_the_path():
+    laid = layout_lesson(moving_lesson(), CONFIG)
+    start, end = laid[0].by_id()["node_a"], laid[1].by_id()["node_a"]
+    xs = [
+        interpolate_placed(start, end, p / 10).box.x for p in range(11)
+    ]
+    assert xs == sorted(xs) or xs == sorted(xs, reverse=True), xs
+
+
+def test_interpolation_is_clamped_and_deterministic():
+    laid = layout_lesson(moving_lesson(), CONFIG)
+    start, end = laid[0].by_id()["node_a"], laid[1].by_id()["node_a"]
+    assert interpolate_placed(start, end, -3).box == start.box
+    assert interpolate_placed(start, end, 9).box == end.box
+    assert (
+        interpolate_placed(start, end, 0.37).box
+        == interpolate_placed(start, end, 0.37).box
+    )
+
+
+def test_a_moving_element_is_drawn_once_not_cross_dissolved():
+    """The Phase 2C change, asserted against the Phase 2A behaviour.
+
+    A cross-dissolve leaves a ghost at the old position throughout the
+    transition. Movement does not: at the midpoint, the element is
+    somewhere between, and BOTH endpoints are empty.
+    """
+    laid = layout_lesson(moving_lesson(), CONFIG)
+    diff = diff_scenes(laid[0], laid[1])
+    frame = render_transition_frame("T", laid[0], laid[1], diff, 0.5, CONFIG)
+
+    start_box = laid[0].by_id()["node_a"].box
+    end_box = laid[1].by_id()["node_a"].box
+    mid_box = interpolate_placed(
+        laid[0].by_id()["node_a"], laid[1].by_id()["node_a"], 0.5
+    ).box
+
+    background = frame.getpixel((4, CONFIG.height // 2))
+
+    assert frame.getpixel((mid_box.center_x, mid_box.center_y)) != background, (
+        "nothing was drawn at the interpolated position"
+    )
+    assert frame.getpixel((start_box.center_x, start_box.center_y)) == background, (
+        "a ghost remains where the element started — this is a dissolve, "
+        "not a move"
+    )
+    assert frame.getpixel((end_box.center_x, end_box.center_y)) == background, (
+        "the element is already at its destination halfway through"
+    )
+
+
+def test_a_pointer_follows_when_it_retargets():
+    built = lesson(scenes=[
+        scene(scene_id="one", elements=cells([1, 2, 3]) + [
+            element(id="mid", kind="pointer", value="mid", target_id="array_0"),
+        ]),
+        scene(scene_id="two", elements=cells([1, 2, 3]) + [
+            element(id="mid", kind="pointer", value="mid", target_id="array_2"),
+        ]),
+    ])
+    laid = layout_lesson(built, CONFIG)
+    start, end = laid[0].by_id()["mid"], laid[1].by_id()["mid"]
+
+    assert start.box.x != end.box.x, "the pointer moved to a new target"
+    assert start.target_box != end.target_box
+
+    middle = interpolate_placed(start, end, 0.5)
+    low, high = sorted((start.box.x, end.box.x))
+    assert low < middle.box.x < high
+    assert middle.target_box is not None, "the aim is interpolated too"
+
+
+def test_array_cells_move_when_the_row_resizes():
+    built = lesson(scenes=[
+        scene(scene_id="wide", elements=cells([1, 2, 3, 4, 5])),
+        scene(scene_id="narrow", elements=cells([1, 2])),
+    ])
+    laid = layout_lesson(built, CONFIG)
+    # The row re-centres, so a surviving cell shifts.
+    assert laid[0].by_id()["array_0"].box.x != laid[1].by_id()["array_0"].box.x
+
+
+def test_a_value_that_changes_swaps_once_rather_than_smearing():
+    a = PlacedElementFor("counter", "0")
+    b = PlacedElementFor("counter", "1")
+    assert interpolate_placed(a, b, 0.2).value == "0"
+    assert interpolate_placed(a, b, 0.8).value == "1"
+
+
+def PlacedElementFor(identity, value):
+    from app.services.video_layout import PlacedElement
+
+    return PlacedElement(id=identity, kind="text", value=value,
+                         state="default", box=Box(0, 0, 100, 40))
+
+
+# --- state transitions ------------------------------------------------------
+
+def test_a_state_change_is_interpolated_not_snapped():
+    start = video_renderer.STATE_STYLES["default"]
+    end = video_renderer.STATE_STYLES["highlighted"]
+    middle = interpolate_style(start, end, 0.5)
+
+    assert middle != start and middle != end
+    for channel in range(3):
+        low, high = sorted((start.border[channel], end.border[channel]))
+        assert low <= middle.border[channel] <= high
+    low, high = sorted((start.lift, end.lift))
+    assert low <= middle.lift <= high
+
+
+def test_style_interpolation_hits_both_endpoints_exactly():
+    start = video_renderer.STATE_STYLES["muted"]
+    end = video_renderer.STATE_STYLES["active"]
+    assert interpolate_style(start, end, 0.0) == start
+    assert interpolate_style(start, end, 1.0) == end
+
+
+def test_style_interpolation_is_clamped():
+    start = video_renderer.STATE_STYLES["default"]
+    end = video_renderer.STATE_STYLES["muted"]
+    assert interpolate_style(start, end, -2) == start
+    assert interpolate_style(start, end, 5) == end
+
+
+def test_a_persisting_element_changing_state_animates_its_treatment():
+    built = lesson(scenes=[
+        scene(scene_id="one", elements=cells([4], ["default"])),
+        scene(scene_id="two", elements=cells([4], ["active"])),
+    ])
+    laid = layout_lesson(built, CONFIG)
+    diff = diff_scenes(laid[0], laid[1])
+
+    quarter = render_transition_frame(
+        "T", laid[0], laid[1], diff, 0.25, CONFIG).tobytes()
+    three_q = render_transition_frame(
+        "T", laid[0], laid[1], diff, 0.75, CONFIG).tobytes()
+    start = render_scene_frame("T", laid[0], CONFIG).tobytes()
+    end = render_scene_frame("T", laid[1], CONFIG).tobytes()
+
+    assert len({quarter, three_q, start, end}) == 4, (
+        "the treatment should pass through intermediate stages"
+    )
+
+
+# --- entering and leaving still behave ---------------------------------------
+
+def test_an_element_that_disappears_leaves():
+    built = lesson(scenes=[
+        scene(scene_id="both", elements=[
+            element(id="A", value="1"), element(id="B", value="2"),
+        ]),
+        scene(scene_id="one", elements=[element(id="A", value="1")]),
+    ])
+    laid = layout_lesson(built, CONFIG)
+    diff = diff_scenes(laid[0], laid[1])
+    assert diff.leaving == ("B",)
+    assert diff.persisting == ("A",)
+    assert diff.entering == ()
+
+
+def test_an_element_that_appears_enters():
+    built = lesson(scenes=[
+        scene(scene_id="one", elements=[element(id="A", value="1")]),
+        scene(scene_id="both", elements=[
+            element(id="A", value="1"), element(id="B", value="2"),
+        ]),
+    ])
+    laid = layout_lesson(built, CONFIG)
+    diff = diff_scenes(laid[0], laid[1])
+    assert diff.entering == ("B",)
+    assert diff.persisting == ("A",)
+    assert diff.leaving == ()
+
+
+def test_a_leaving_element_fades_rather_than_vanishing():
+    built = lesson(scenes=[
+        scene(scene_id="both", elements=[
+            element(id="A", kind="node", value="1"),
+            element(id="B", kind="node", value="2"),
+        ]),
+        scene(scene_id="one", elements=[
+            element(id="A", kind="node", value="1"),
+        ]),
+    ])
+    laid = layout_lesson(built, CONFIG)
+    diff = diff_scenes(laid[0], laid[1])
+    leaving_box = laid[0].by_id()["B"].box
+
+    background = render_scene_frame("T", laid[1], CONFIG).getpixel(
+        (leaving_box.center_x, leaving_box.center_y)
+    )
+    early = render_transition_frame("T", laid[0], laid[1], diff, 0.1, CONFIG)
+    assert early.getpixel((leaving_box.center_x, leaving_box.center_y)) != background, (
+        "a leaving element should still be visible early in the fade"
+    )
+
+
+def test_a_completed_transition_still_lands_exactly_on_the_next_scene():
+    """The Phase 2A guarantee, re-checked now that elements move."""
+    laid = layout_lesson(moving_lesson(), CONFIG)
+    diff = diff_scenes(laid[0], laid[1])
+    assert (
+        render_transition_frame("T", laid[0], laid[1], diff, 1.0, CONFIG).tobytes()
+        == render_scene_frame("T", laid[1], CONFIG).tobytes()
+    )
+
+
+def test_captions_hand_over_instead_of_superimposing():
+    """Two centred sentences blended at half alpha are unreadable."""
+    built = lesson(scenes=[
+        scene(scene_id="one", caption="The first caption here.",
+              narration="One."),
+        scene(scene_id="two", caption="A different second caption.",
+              narration="Two."),
+    ])
+    laid = layout_lesson(built, CONFIG)
+    diff = diff_scenes(laid[0], laid[1])
+
+    def caption_band(progress):
+        frame = render_transition_frame(
+            "T", laid[0], laid[1], diff, progress, CONFIG)
+        return frame.crop((0, CONFIG.stage_bottom() + 4,
+                           CONFIG.width, CONFIG.height))
+
+    blank = caption_band(0.5)
+    # At the handover point neither caption is drawn, so the band matches
+    # a band with no text in it at all.
+    empty = render_scene_frame("T", layout_scene(scene(
+        scene_id="x", caption=" ", narration="n"), CONFIG), CONFIG).crop(
+            (0, CONFIG.stage_bottom() + 4, CONFIG.width, CONFIG.height))
+    assert blank.tobytes() == empty.tobytes(), (
+        "both captions should be gone at the midpoint"
+    )
+
+    # And each is present on its own side of the handover.
+    assert caption_band(0.1).tobytes() != empty.tobytes()
+    assert caption_band(0.9).tobytes() != empty.tobytes()
+
+
+def test_movement_frames_are_reproducible():
+    laid = layout_lesson(moving_lesson(), CONFIG)
+    diff = diff_scenes(laid[0], laid[1])
+    first = [
+        render_transition_frame("T", laid[0], laid[1], diff, p / 8, CONFIG).tobytes()
+        for p in range(9)
+    ]
+    second = [
+        render_transition_frame("T", laid[0], laid[1], diff, p / 8, CONFIG).tobytes()
+        for p in range(9)
+    ]
+    assert first == second
 
 
 # --------------------------------------------------------------------------

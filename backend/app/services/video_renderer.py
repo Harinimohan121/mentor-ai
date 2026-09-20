@@ -20,22 +20,27 @@ Encoding goes through imageio-ffmpeg, which ships its own ffmpeg binary,
 so nothing here depends on ffmpeg being installed on the machine.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Callable
 
 from PIL import Image, ImageDraw, ImageFont
 
 from app.models.learning import VisualLesson, validate_visual_lesson
 from app.services.video_layout import (
     Box,
+    DRAW_ORDER,
     PlacedElement,
     SceneDiff,
     SceneLayout,
     UnsupportedElementKind,
     VideoRenderConfig,
     build_timeline,
+    code_lines,
     diff_scenes,
+    interpolate_placed,
     layout_lesson,
+    lerp,
 )
 
 __all__ = [
@@ -97,27 +102,48 @@ STATE_STYLES: dict[str, StateStyle] = {
 # rendering never depends on what the machine happens to have installed.
 FONT_CANDIDATES = ("segoeui.ttf", "arial.ttf", "DejaVuSans.ttf")
 
-_font_cache: dict[int, ImageFont.FreeTypeFont] = {}
+# Code wants a monospace face, because alignment is most of what makes a
+# listing readable. Same fallback chain, ending at Pillow's bundled font
+# — which is proportional, so code still renders, just less tidily.
+MONO_CANDIDATES = ("consola.ttf", "cour.ttf", "DejaVuSansMono.ttf",
+                   "LiberationMono-Regular.ttf")
+
+_font_cache: dict[tuple[str, int], ImageFont.FreeTypeFont] = {}
 
 
-def _font(size: int) -> ImageFont.FreeTypeFont:
-    """A font at this size, resolved once and reused.
+def _resolve_font(
+    candidates: tuple[str, ...], size: int, key: str
+) -> ImageFont.FreeTypeFont:
+    """Resolve a face once and reuse it.
 
     Deterministic on any given machine. Across machines the face may
     differ if one has Segoe UI and another does not, which changes
     glyph widths and therefore where text wraps — the layout, timing and
     frame count are unaffected.
     """
-    if size not in _font_cache:
-        for name in FONT_CANDIDATES:
-            try:
-                _font_cache[size] = ImageFont.truetype(name, size)
-                break
-            except OSError:
-                continue
-        else:
-            _font_cache[size] = ImageFont.load_default(size=size)
-    return _font_cache[size]
+    cached = _font_cache.get((key, size))
+    if cached is not None:
+        return cached
+
+    for name in candidates:
+        try:
+            font = ImageFont.truetype(name, size)
+            break
+        except OSError:
+            continue
+    else:
+        font = ImageFont.load_default(size=size)
+
+    _font_cache[(key, size)] = font
+    return font
+
+
+def _font(size: int) -> ImageFont.FreeTypeFont:
+    return _resolve_font(FONT_CANDIDATES, size, "sans")
+
+
+def _mono_font(size: int) -> ImageFont.FreeTypeFont:
+    return _resolve_font(MONO_CANDIDATES, size, "mono")
 
 
 # --------------------------------------------------------------------------
@@ -179,117 +205,308 @@ def _rgba(colour: tuple[int, int, int], opacity: float) -> tuple[int, int, int, 
     return (*colour, max(0, min(255, round(255 * opacity))))
 
 
+def _lerp_colour(
+    start: tuple[int, int, int], end: tuple[int, int, int], progress: float
+) -> tuple[int, int, int]:
+    """Straight-line blend per channel, rounded to whole values."""
+    return tuple(  # type: ignore[return-value]
+        round(lerp(a, b, progress)) for a, b in zip(start, end)
+    )
+
+
+def interpolate_style(
+    start: StateStyle, end: StateStyle, progress: float
+) -> StateStyle:
+    """A visual treatment part way between two states.
+
+    What makes 'default -> highlighted' read as a change rather than a
+    jump: the fill, border and text colours slide, the element rises, and
+    a muted element fades out of the way over the same moment. Border
+    width is rounded because a stroke cannot be 1.4 pixels wide.
+    """
+    progress = max(0.0, min(1.0, progress))
+    return StateStyle(
+        fill=_lerp_colour(start.fill, end.fill, progress),
+        border=_lerp_colour(start.border, end.border, progress),
+        text=_lerp_colour(start.text, end.text, progress),
+        border_width=round(lerp(start.border_width, end.border_width, progress)),
+        opacity=lerp(start.opacity, end.opacity, progress),
+        lift=round(lerp(start.lift, end.lift, progress)),
+    )
+
+
 # --------------------------------------------------------------------------
 # drawing one element
+#
+# One function per kind, all with the same signature, all reached through
+# the DRAWERS registry below. Adding a primitive means writing one of
+# these and naming it there; nothing in the rendering loop changes.
 # --------------------------------------------------------------------------
+
+def _draw_array(draw, element, config, style, alpha, box):
+    draw.rounded_rectangle(
+        [box.x, box.y, box.right, box.bottom],
+        radius=8,
+        fill=_rgba(style.fill, alpha),
+        outline=_rgba(style.border, alpha),
+        width=style.border_width,
+    )
+    font = _font(config.cell_size)
+    _draw_centred(
+        draw, box, _fit_single_line(element.value, font, box.width - 12),
+        font, _rgba(style.text, alpha),
+    )
+
+
+def _draw_text(draw, element, config, style, alpha, box):
+    font = _font(config.text_size)
+    lines = wrap_text(element.value, font, box.width)
+    line_height = config.text_size + 8
+    start_y = box.center_y - (len(lines) - 1) * line_height // 2
+    for index, line in enumerate(lines):
+        draw.text(
+            (config.width // 2, start_y + index * line_height),
+            line, font=font, fill=_rgba(style.text, alpha), anchor="mm",
+        )
+
+
+def _draw_label(draw, element, config, style, alpha, box):
+    font = _font(config.attached_size)
+    _draw_centred(
+        draw, box, _fit_single_line(element.value, font, box.width),
+        font, _rgba(style.border, alpha),
+    )
+    if element.target_box is not None:
+        # A short tick joining the label to what it names, so the
+        # association survives a crowded row.
+        draw.line(
+            [
+                (box.center_x, box.y - config.attachment_gap + 4),
+                (box.center_x, box.y - 2),
+            ],
+            fill=_rgba(style.border, alpha), width=2,
+        )
+
+
+def _draw_pointer(draw, element, config, style, alpha, box):
+    colour = _rgba(style.border, alpha)
+    tip_y = box.y - config.attachment_gap + 2
+    half = 9
+    # A triangle aimed up at the target, then the pointer's own text
+    # beneath it.
+    draw.polygon(
+        [
+            (box.center_x, tip_y),
+            (box.center_x - half, tip_y + half + 2),
+            (box.center_x + half, tip_y + half + 2),
+        ],
+        fill=colour,
+    )
+    font = _font(config.attached_size)
+    draw.text(
+        (box.center_x, box.bottom - 6),
+        _fit_single_line(element.value, font, box.width + 24),
+        font=font, fill=colour, anchor="ms",
+    )
+
+
+def _draw_arrow(draw, element, config, style, alpha, box):
+    """A shaft running up to the edge of the target, with a head on it."""
+    colour = _rgba(style.border, alpha)
+
+    if element.target_box is not None:
+        head_y = element.target_box.bottom + 5
+        draw.line(
+            [(box.center_x, box.y), (box.center_x, head_y + 8)],
+            fill=colour, width=2,
+        )
+        half = 7
+        draw.polygon(
+            [
+                (box.center_x, head_y),
+                (box.center_x - half, head_y + half + 2),
+                (box.center_x + half, head_y + half + 2),
+            ],
+            fill=colour,
+        )
+
+    font = _font(config.attached_size)
+    draw.text(
+        (box.center_x, box.bottom),
+        _fit_single_line(element.value, font, box.width + 24),
+        font=font, fill=colour, anchor="ms",
+    )
+
+
+# --- Phase 2B primitives ---------------------------------------------------
+
+def _draw_node(draw, element, config, style, alpha, box):
+    """A circle, so a node never reads as an array cell.
+
+    Same palette, different shape: shape carries the kind and colour
+    carries the state, which keeps the two readable independently.
+    """
+    draw.ellipse(
+        [box.x, box.y, box.right, box.bottom],
+        fill=_rgba(style.fill, alpha),
+        outline=_rgba(style.border, alpha),
+        width=style.border_width,
+    )
+    font = _font(config.node_size)
+    _draw_centred(
+        draw, box, _fit_single_line(element.value, font, box.width - 16),
+        font, _rgba(style.text, alpha),
+    )
+
+    # A node may link to another node. The connector is drawn from edge to
+    # edge along the straight line between centres, so it never crosses
+    # into either circle.
+    if element.target_box is not None:
+        _draw_node_link(draw, box, element.target_box, style, alpha)
+
+
+def _draw_node_link(draw, source, target, style, alpha) -> None:
+    """A straight connector between two circles, stopping at their edges."""
+    from math import hypot
+
+    dx = target.center_x - source.center_x
+    dy = target.center_y - source.center_y
+    distance = hypot(dx, dy)
+    if distance < 1:
+        return
+
+    ux, uy = dx / distance, dy / distance
+    start = (
+        source.center_x + ux * source.width / 2,
+        source.center_y + uy * source.height / 2,
+    )
+    end = (
+        target.center_x - ux * (target.width / 2 + 9),
+        target.center_y - uy * (target.height / 2 + 9),
+    )
+    colour = _rgba(style.border, alpha)
+    draw.line([start, end], fill=colour, width=2)
+
+    # A small head, perpendicular to the line, so direction is visible.
+    half = 7
+    px, py = -uy, ux
+    tip = (end[0] + ux * 9, end[1] + uy * 9)
+    draw.polygon(
+        [
+            tip,
+            (end[0] + px * half, end[1] + py * half),
+            (end[0] - px * half, end[1] - py * half),
+        ],
+        fill=colour,
+    )
+
+
+def _draw_stack(draw, element, config, style, alpha, box):
+    """One item of a pile. Layout decided which height it sits at."""
+    draw.rounded_rectangle(
+        [box.x, box.y, box.right, box.bottom],
+        radius=4,
+        fill=_rgba(style.fill, alpha),
+        outline=_rgba(style.border, alpha),
+        width=style.border_width,
+    )
+    font = _font(config.stack_size)
+    _draw_centred(
+        draw, box, _fit_single_line(element.value, font, box.width - 20),
+        font, _rgba(style.text, alpha),
+    )
+
+
+def _draw_code(draw, element, config, style, alpha, box):
+    """A listing in a panel, line breaks preserved and overflow clipped.
+
+    Monospaced where one is available, because alignment is most of what
+    makes code readable. No highlighting: that would mean parsing a
+    language the renderer was never told, and guessing wrong is worse
+    than plain text.
+    """
+    draw.rounded_rectangle(
+        [box.x, box.y, box.right, box.bottom],
+        radius=6,
+        fill=_rgba(SURFACE if style.fill == BACKGROUND else style.fill, alpha),
+        outline=_rgba(style.border, alpha),
+        width=style.border_width,
+    )
+
+    font = _mono_font(config.code_size)
+    usable = box.width - 2 * config.code_padding
+    top = box.y + config.code_padding
+
+    for index, line in enumerate(code_lines(element.value, config)):
+        draw.text(
+            (box.x + config.code_padding, top + index * config.code_line_height),
+            _fit_single_line(line, font, usable),
+            font=font, fill=_rgba(style.text, alpha), anchor="la",
+        )
+
+
+def _draw_group(draw, element, config, style, alpha, box):
+    """An outlined region with its name in the top-left.
+
+    Drawn as an outline with no fill so it frames its contents instead of
+    hiding them, and behind everything else — DRAW_ORDER puts it first.
+    """
+    draw.rounded_rectangle(
+        [box.x, box.y, box.right, box.bottom],
+        radius=10,
+        fill=None,
+        outline=_rgba(style.border, alpha * 0.8),
+        width=max(1, style.border_width),
+    )
+    font = _font(config.group_size)
+    draw.text(
+        (box.x + 12, box.y + 6),
+        _fit_single_line(element.value, font, box.width - 24),
+        font=font, fill=_rgba(style.border, alpha), anchor="la",
+    )
+
+
+# One dispatch point. A new primitive is a function plus an entry here;
+# nothing in the rendering loop has to change.
+DRAWERS: dict[str, Callable] = {
+    "array": _draw_array,
+    "text": _draw_text,
+    "label": _draw_label,
+    "pointer": _draw_pointer,
+    "arrow": _draw_arrow,
+    "node": _draw_node,
+    "stack": _draw_stack,
+    "code": _draw_code,
+    "group": _draw_group,
+}
+
 
 def _draw_element(
     draw: ImageDraw.ImageDraw,
     element: PlacedElement,
     config: VideoRenderConfig,
     opacity: float,
+    style: StateStyle | None = None,
 ) -> None:
     """Draw one placed element at the given opacity.
 
     `opacity` is the transition's, multiplied by the state's own: a muted
     element that is also fading out is fainter than either alone.
+
+    `style` overrides the element's own during a transition, when the
+    style is being interpolated between two states.
     """
-    style = STATE_STYLES[element.state]
-    alpha = opacity * style.opacity
+    style = style or STATE_STYLES[element.state]
+    drawer = DRAWERS.get(element.kind)
+    if drawer is None:
+        raise UnsupportedElementKind(
+            f"{element.kind!r} reached the renderer with no drawer "
+            f"registered; known kinds are {sorted(DRAWERS)}"
+        )
+
     box = Box(element.box.x, element.box.y + style.lift,
               element.box.width, element.box.height)
-
-    if element.kind == "array":
-        draw.rounded_rectangle(
-            [box.x, box.y, box.right, box.bottom],
-            radius=8,
-            fill=_rgba(style.fill, alpha),
-            outline=_rgba(style.border, alpha),
-            width=style.border_width,
-        )
-        font = _font(config.cell_size)
-        _draw_centred(
-            draw, box,
-            _fit_single_line(element.value, font, box.width - 12),
-            font, _rgba(style.text, alpha),
-        )
-
-    elif element.kind == "text":
-        font = _font(config.text_size)
-        lines = wrap_text(element.value, font, box.width)
-        line_height = config.text_size + 8
-        start_y = box.center_y - (len(lines) - 1) * line_height // 2
-        for index, line in enumerate(lines):
-            draw.text(
-                (config.width // 2, start_y + index * line_height),
-                line, font=font, fill=_rgba(style.text, alpha), anchor="mm",
-            )
-
-    elif element.kind == "label":
-        font = _font(config.attached_size)
-        _draw_centred(
-            draw, box,
-            _fit_single_line(element.value, font, box.width),
-            font, _rgba(style.border, alpha),
-        )
-        if element.target_box is not None:
-            # A short tick joining the label to what it names, so the
-            # association survives a crowded row.
-            draw.line(
-                [
-                    (box.center_x, box.y - config.attachment_gap + 4),
-                    (box.center_x, box.y - 2),
-                ],
-                fill=_rgba(style.border, alpha), width=2,
-            )
-
-    elif element.kind == "pointer":
-        colour = _rgba(style.border, alpha)
-        tip_y = box.y - config.attachment_gap + 2
-        half = 9
-        # A triangle aimed up at the target, then the pointer's own text
-        # beneath it.
-        draw.polygon(
-            [
-                (box.center_x, tip_y),
-                (box.center_x - half, tip_y + half + 2),
-                (box.center_x + half, tip_y + half + 2),
-            ],
-            fill=colour,
-        )
-        font = _font(config.attached_size)
-        draw.text(
-            (box.center_x, box.bottom - 6),
-            _fit_single_line(element.value, font, box.width + 24),
-            font=font, fill=colour, anchor="ms",
-        )
-
-    elif element.kind == "arrow":
-        colour = _rgba(style.border, alpha)
-        if element.target_box is not None:
-            start = (box.x, box.bottom)
-            end = (element.target_box.center_x, element.target_box.bottom + 6)
-            draw.line([start, end], fill=colour, width=2)
-            half = 7
-            draw.polygon(
-                [
-                    (end[0], end[1] - half),
-                    (end[0] - half, end[1] + half - 2),
-                    (end[0] + half, end[1] + half - 2),
-                ],
-                fill=colour,
-            )
-        font = _font(config.attached_size)
-        draw.text(
-            (box.x, box.y), _fit_single_line(element.value, font, box.width),
-            font=font, fill=colour, anchor="ls",
-        )
-
-    else:  # pragma: no cover - layout rejects these before drawing
-        raise UnsupportedElementKind(
-            f"{element.kind!r} reached the renderer; layout should have "
-            "refused it"
-        )
+    drawer(draw, element, config, style, opacity * style.opacity, box)
 
 
 # --------------------------------------------------------------------------
@@ -371,10 +588,23 @@ def _draw_caption(
     canvas.alpha_composite(layer)
 
 
+def _in_draw_order(
+    elements: list[tuple[PlacedElement, StateStyle | None]],
+) -> list[tuple[PlacedElement, StateStyle | None]]:
+    """Containers behind, annotations in front, everything else between.
+
+    A stable sort, so two elements at the same depth keep the order the
+    scene listed them in and the same lesson always draws identically.
+    """
+    return sorted(
+        elements, key=lambda pair: DRAW_ORDER.get(pair[0].kind, 1)
+    )
+
+
 def _compose_frame(
     title: str,
     config: VideoRenderConfig,
-    groups: list[tuple[list[PlacedElement], float]],
+    groups: list[tuple[list[tuple[PlacedElement, StateStyle | None]], float]],
     captions: list[tuple[str, str, float]],
 ) -> Image.Image:
     """One frame: chrome, then each element group at its own opacity.
@@ -383,6 +613,9 @@ def _compose_frame(
     opacity and arriving ones at a rising opacity in the same frame.
     Each group gets its own RGBA layer, which is what keeps overlapping
     shapes from compounding each other's alpha.
+
+    Each element may carry an explicit style, which is how a persisting
+    element is drawn part way between two states.
     """
     canvas = Image.new("RGBA", (config.width, config.height), (*BACKGROUND, 255))
     _draw_chrome(canvas, title, config)
@@ -392,8 +625,8 @@ def _compose_frame(
             continue
         layer = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
         draw = ImageDraw.Draw(layer)
-        for element in elements:
-            _draw_element(draw, element, config, opacity)
+        for element, style in _in_draw_order(elements):
+            _draw_element(draw, element, config, opacity, style)
         canvas.alpha_composite(layer)
 
     for caption, emphasis, opacity in captions:
@@ -411,7 +644,7 @@ def render_scene_frame(
     return _compose_frame(
         lesson_title,
         config,
-        groups=[(list(layout.elements), 1.0)],
+        groups=[([(element, None) for element in layout.elements], 1.0)],
         captions=[(layout.caption, layout.emphasis, 1.0)],
     )
 
@@ -429,37 +662,54 @@ def render_transition_frame(
     Identity decides what happens to each element, which is what the
     stable ids in the contract are for:
 
-      leaving     in the previous scene only  -> fades out
-      entering    in the current scene only   -> fades in
-      persisting  in both                     -> cross-fades in place,
-                                                 so a state change reads
-                                                 as a change rather than
-                                                 a flicker
+      leaving     in the previous scene only  -> fades out where it was
+      entering    in the current scene only   -> fades in where it lands
+      persisting  in both                     -> MOVES, as one solid
+                                                 object, from the
+                                                 geometry it had to the
+                                                 geometry it is given
 
-    A persisting element whose position moved cross-dissolves between the
-    two positions rather than sliding. Interpolating the move is a later
-    phase; doing it badly now would look worse than not doing it.
+    A persisting element is drawn once, not twice. Its box is
+    interpolated between the two placements and its style between the two
+    states, so a cell that shifts along a row slides there while its
+    highlight comes up, instead of one copy dissolving into another in a
+    different place. That is the whole of Phase 2C: the id said it was
+    the same object, so it is animated as one.
     """
     progress = max(0.0, min(1.0, progress))
     before, after = previous.by_id(), current.by_id()
 
-    leaving = [before[i] for i in diff.leaving if i in before]
-    entering = [after[i] for i in diff.entering if i in after]
-    persisting_before = [before[i] for i in diff.persisting if i in before]
-    persisting_after = [after[i] for i in diff.persisting if i in after]
+    leaving = [(before[i], None) for i in diff.leaving if i in before]
+    entering = [(after[i], None) for i in diff.entering if i in after]
+
+    moving: list[tuple[PlacedElement, StateStyle | None]] = []
+    for identity in diff.persisting:
+        start, end = before.get(identity), after.get(identity)
+        if start is None or end is None:  # pragma: no cover - diff guarantees
+            continue
+        moving.append((
+            interpolate_placed(start, end, progress),
+            interpolate_style(
+                STATE_STYLES[start.state], STATE_STYLES[end.state], progress
+            ),
+        ))
 
     return _compose_frame(
         lesson_title,
         config,
         groups=[
             (leaving, 1.0 - progress),
-            (persisting_before, 1.0 - progress),
-            (persisting_after, progress),
+            (moving, 1.0),
             (entering, progress),
         ],
+        # Captions hand over rather than cross-fade. Both are centred
+        # prose, so blending them superimposes two sentences into an
+        # unreadable smear at the midpoint; going out over the first half
+        # and in over the second leaves a clean instant with neither.
+        # Shapes may safely overlap during a move — words may not.
         captions=[
-            (previous.caption, previous.emphasis, 1.0 - progress),
-            (current.caption, current.emphasis, progress),
+            (previous.caption, previous.emphasis, max(0.0, 1.0 - progress * 2)),
+            (current.caption, current.emphasis, max(0.0, progress * 2 - 1.0)),
         ],
     )
 

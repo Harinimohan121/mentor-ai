@@ -79,10 +79,13 @@ cd backend
 .venv/Scripts/python tests/test_learner_model.py
 .venv/Scripts/python tests/test_assessment_and_explanation.py
 .venv/Scripts/python tests/test_visual_lesson.py
+.venv/Scripts/python tests/test_video_renderer.py
 ```
 
-308 tests, none of which call Gemini — the agents are stubbed, so the suite is
-free to run and safe to repeat.
+419 tests, none of which call Gemini. The agents are stubbed, and
+`tests/no_gemini.py` replaces the one function every route to the API passes
+through, so a test that reaches for the live model fails with *Real Gemini
+calls are forbidden during tests* rather than spending quota.
 
 ```bash
 cd frontend
@@ -98,7 +101,8 @@ backend/
     agents/                  one file per agent, none of which know each other
     models/                  the contracts agents pass between them
     orchestration/           the only place agents are sequenced
-    services/                Gemini client, learner model, pending assessments
+    services/                Gemini client, learner model, pending assessments,
+                             and the video renderer
   tests/
 frontend/
   src/
@@ -116,3 +120,48 @@ answers: the generated question set stays in memory on the server and the
 client is given an opaque handle to it, so marking is something only the
 backend can do. That memory is not a database — restart the server and any
 unanswered assessment is gone, along with every learner profile.
+
+## Rendering a lesson to video
+
+Three layers, each ignorant of the next:
+
+```
+VisualLesson      what is on screen and what to say about it — semantic
+                  only: no coordinates, colours, fonts or durations
+     ↓
+video_layout      deterministic geometry and timing. Pure functions, no
+                  Pillow and no ffmpeg, so layout is tested as arithmetic
+     ↓
+video_renderer    deterministic frame drawing and MP4 encoding
+```
+
+Nothing upstream can influence how the video looks. The Visual Explanation
+Agent has never heard of a renderer, and the renderer never calls Gemini.
+
+**Element ids are the animation mechanism.** An id names one thing for the
+whole lesson, so the renderer can compare consecutive scenes and know what
+happened to each object:
+
+```
+same id in both scenes   → one object → it MOVES between the two computed
+                           positions, and its state is interpolated with it
+id only in the new scene → entering  → fades in where it lands
+id only in the old scene → leaving   → fades out where it was
+```
+
+That last rule is why a scene may hold fewer elements than the one before
+it: an array shrinking from seven cells to three is four elements leaving,
+not an error.
+
+Rendering is callable on its own and is not wired into `/learn`:
+
+```python
+from app.services.video_renderer import render_visual_lesson
+
+path = render_visual_lesson(lesson)   # backend/generated_videos/<slug>.mp4
+```
+
+Nine element kinds are drawn — `array`, `text`, `pointer`, `label`, `arrow`,
+`group`, `code`, `stack`, `node` — each by one function in the `DRAWERS`
+registry. ffmpeg does not need to be installed; `imageio-ffmpeg` brings its
+own.
