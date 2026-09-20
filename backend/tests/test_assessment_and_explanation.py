@@ -237,7 +237,8 @@ def install_stubs(concept_name="Binary Search"):
         return explanation(c.concept)
 
     def _plan(c, learner_context=None, concept_context=None,
-              raise_difficulty_to=None):
+              raise_difficulty_to=None, reteach_misconception=None,
+              avoid_explanation_style=None):
         return plan()
 
     # Stands in for create_visual_lesson: the orchestrator asks for the

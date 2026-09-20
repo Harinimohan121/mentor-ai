@@ -26,6 +26,8 @@ main.py should only ever call functions from this module for multi-agent
 flows; it should never import two agents itself and call them in sequence.
 """
 
+import logging
+
 from app.agents.adaptation import decide_adaptation
 from app.agents.assessment import create_assessment, evaluate_assessment
 from app.agents.concept_analysis import analyze_concept
@@ -33,21 +35,34 @@ from app.agents.concept_explanation import create_concept_explanation
 from app.agents.learning_planner import create_learning_plan
 from app.agents.visual_explanation import create_visual_lesson
 from app.models.learning import (
+    NEXT_LESSON_UNAVAILABLE,
     AdaptationOutcome,
+    AdaptationTrace,
     AssessmentSubmission,
     ConceptAnalysis,
     LearningPlan,
     LearningSession,
+    NextLessonState,
     VisualExplanation,
+    VisualLesson,
     grade_submission,
 )
-from app.services.assessment_store import get_assessment, store_assessment
-from app.services.lesson_video import request_lesson_video
+from app.services.assessment_store import (
+    get_assessment,
+    record_outcome,
+    recorded_outcome,
+    store_assessment,
+)
 from app.services.learner_model import (
     build_concept_context,
     build_learner_context,
     update_learner_from_result,
 )
+from app.services.lesson_video import request_lesson_video
+from app.services.observability import Timings, event
+from app.services import observability
+
+logger = logging.getLogger(__name__)
 
 
 def build_learning_session(learner_id: str, prompt: str) -> LearningSession:
@@ -70,9 +85,16 @@ def build_learning_session(learner_id: str, prompt: str) -> LearningSession:
     learning — concept_progress stays empty until an assessment is graded
     in process_assessment_submission().
     """
+    timings = Timings()
+    event(observability.LEARNING_REQUEST_STARTED, learner_id=learner_id,
+          prompt_characters=len(prompt))
+
     learner_context = build_learner_context(learner_id)
 
-    concept = analyze_concept(prompt)
+    with timings.measure("concept_analysis"):
+        concept = analyze_concept(prompt)
+    event(observability.CONCEPT_ANALYZED, concept_id=concept.concept_id,
+          difficulty=concept.difficulty)
 
     # Only now can prior progress be looked up: the canonical
     # concept_id is derived from the agent's concept name, not from
@@ -94,14 +116,19 @@ def build_learning_session(learner_id: str, prompt: str) -> LearningSession:
     # The agent produces the full semantic lesson; the frames the
     # frontend draws are projected from it rather than generated
     # separately, so the two can never describe different teaching.
-    visual_lesson = create_visual_lesson(concept, plan)
+    with timings.measure("visual_lesson"):
+        visual_lesson = create_visual_lesson(concept, plan)
     visual_explanation = visual_lesson.for_frames()
+    event(observability.LESSON_GENERATED, concept_id=concept.concept_id,
+          scenes=len(visual_lesson.scenes))
 
     # The lesson is already written, so the video is made from it rather
     # than by asking anything to generate one. This never raises: a
     # lesson whose video fails is still a lesson, and the learner gets
     # the explanation, the frames and the assessment regardless.
     video = request_lesson_video(visual_lesson)
+    event(observability.VIDEO_JOB_CREATED, job_id=video.job_id,
+          status=video.status)
 
     # Deliberately the projection, not the lesson. The assessment prompt
     # already carries the concept, the plan and the written explanation;
@@ -118,6 +145,8 @@ def build_learning_session(learner_id: str, prompt: str) -> LearningSession:
     # The generated assessment carries its own answer key, so it stays
     # here; the learner gets the questions and a handle to the rest.
     assessment_id = store_assessment(learner_id, concept.concept_id, assessment)
+    event(observability.LEARNING_REQUEST_COMPLETED,
+          concept_id=concept.concept_id, **timings.as_fields())
 
     return LearningSession(
         concept=concept,
@@ -158,6 +187,19 @@ def process_assessment_submission(
     learner model turns the same result into mastery and misconception
     state on its own terms — the decision never writes that state.
     """
+    # An assessment is answered once. If this handle already has an
+    # outcome against it, the attempt has already been marked and already
+    # moved this learner's mastery, so the only correct answer is the one
+    # given the first time. Checked before anything else, because
+    # everything else has side effects.
+    already = recorded_outcome(
+        learner_id, concept.concept_id, submission.assessment_id
+    )
+    if already is not None:
+        event(observability.ASSESSMENT_REPLAYED,
+              concept_id=concept.concept_id)
+        return already
+
     # Read before writing: this is the learner's state as it stood BEFORE
     # the attempt, which is what makes it background the new evidence can
     # outrank rather than a restatement of it.
@@ -171,6 +213,8 @@ def process_assessment_submission(
     )
 
     review = grade_submission(assessment, submission)
+    event(observability.ASSESSMENT_SUBMITTED, concept_id=concept.concept_id,
+          correct=review.correct_count, total=review.total_questions)
     result = evaluate_assessment(concept, review)
     decision = decide_adaptation(
         concept, plan, visual_explanation, result,
@@ -192,6 +236,11 @@ def process_assessment_submission(
         checked_misconceptions=review.checked_misconceptions(assessment),
     )
 
+    event(observability.LEARNER_UPDATED, concept_id=concept.concept_id,
+          understanding=result.understanding)
+    event(observability.ADAPTATION_DECIDED, action=decision.action,
+          concept_id=concept.concept_id)
+
     # Carry out the decision rather than re-deciding it:
     #
     #   re_explain          teach it again differently, same plan
@@ -203,51 +252,39 @@ def process_assessment_submission(
     # orchestrator supplies no educational judgement of its own.
     next_visual_lesson = None
     next_visual_explanation = None
-
-    if decision.action == "increase_difficulty":
-        # A harder lesson needs a harder plan. Reusing the original one
-        # with a raised difficulty string would leave the Visual
-        # Explanation Agent implementing steps written for the easier
-        # treatment, so the Planner — which owns how a concept is taught
-        # — is asked again, with the direction the decision set and the
-        # learner's evidence as it now stands.
-        harder_plan = create_learning_plan(
-            concept,
-            learner_context=build_learner_context(learner_id),
-            concept_context=build_concept_context(
-                learner_id, concept.concept_id
-            ),
-            raise_difficulty_to=decision.difficulty,
-        )
-        next_visual_lesson = create_visual_lesson(
-            concept,
-            harder_plan,
-            difficulty=decision.difficulty,
-            adaptation_action=decision.action,
-        )
-
-    elif decision.action == "re_explain":
-        next_visual_lesson = create_visual_lesson(
-            concept,
-            plan,
-            explanation_style=decision.new_explanation_style,
-            target_misconception=decision.target_misconception,
-            difficulty=decision.difficulty,
-            adaptation_action=decision.action,
-        )
-
-    # Projected in one place for both branches, so the re-teaching path
-    # and the harder path cannot drift apart in how they are rendered.
-    # A new lesson gets a new video; the two actions that teach nothing
-    # get neither, which is why this is guarded rather than
-    # unconditional — rendering a video nobody will be shown is pure
-    # cost.
     next_video = None
-    if next_visual_lesson is not None:
-        next_visual_explanation = next_visual_lesson.for_frames()
-        next_video = request_lesson_video(next_visual_lesson)
+    next_plan = None
+    teaches_again = decision.action in ("increase_difficulty", "re_explain")
 
-    return AdaptationOutcome(
+    if teaches_again:
+        try:
+            next_plan, next_visual_lesson = _build_next_teaching(
+                learner_id, concept, plan, decision
+            )
+            next_visual_explanation = next_visual_lesson.for_frames()
+            next_video = request_lesson_video(next_visual_lesson)
+            next_lesson = NextLessonState(status="generated")
+            event(observability.NEXT_LESSON_GENERATED,
+                  action=decision.action, job_id=next_video.job_id)
+        except Exception:
+            # The attempt is already recorded and the grade is already
+            # valid. Failing the whole request here would tell the client
+            # a submission failed that in fact succeeded, and a retry
+            # would mark it a second time — so the failure is reported as
+            # what it is: this one piece is missing.
+            logger.exception(
+                "next teaching could not be generated for %s after %s",
+                concept.concept_id, decision.action,
+            )
+            event(observability.NEXT_LESSON_UNAVAILABLE,
+                  action=decision.action, concept_id=concept.concept_id)
+            next_lesson = NextLessonState(
+                status="unavailable", reason=NEXT_LESSON_UNAVAILABLE
+            )
+    else:
+        next_lesson = NextLessonState(status="not_required")
+
+    outcome = AdaptationOutcome(
         review=review,
         result=result,
         decision=decision,
@@ -255,4 +292,103 @@ def process_assessment_submission(
         next_visual_explanation=next_visual_explanation,
         next_visual_lesson=next_visual_lesson,
         next_video=next_video,
+        next_lesson=next_lesson,
+        trace=_trace(
+            decision, plan, next_plan, next_visual_lesson,
+            prior_context, learner, concept,
+        ),
+    )
+
+    # Remember what this sitting produced, so a client that retries gets
+    # this answer rather than a second attempt.
+    record_outcome(submission.assessment_id, outcome)
+    return outcome
+
+
+def _build_next_teaching(
+    learner_id: str,
+    concept: ConceptAnalysis,
+    plan: LearningPlan,
+    decision,
+) -> tuple[LearningPlan, "VisualLesson"]:
+    """Plan and build the lesson the decision asked for.
+
+    Both teaching actions re-plan, and both do it against the learner's
+    record as it now stands — the attempt that triggered the decision
+    included. Re-explaining used to skip this and hand the original plan
+    straight to the Visual Explanation Agent with a style and a
+    misconception attached, which meant the agent was implementing steps
+    written before the learner got anything wrong. The Planner owns how a
+    concept is taught, so it is the Planner that is asked what to do
+    differently.
+
+    The evidence reaches it through the structures that already exist:
+    ConceptLearningContext carries the open misconceptions, the styles
+    already tried on this concept and the mastery estimate, and
+    LearnerContext carries which styles have preceded mastery or
+    struggling for this person generally.
+    """
+    # Read AFTER the update, so the plan is made against the attempt that
+    # caused it rather than the state before it.
+    learner_context = build_learner_context(learner_id)
+    concept_context = build_concept_context(learner_id, concept.concept_id)
+
+    if decision.action == "increase_difficulty":
+        next_plan = create_learning_plan(
+            concept,
+            learner_context=learner_context,
+            concept_context=concept_context,
+            raise_difficulty_to=decision.difficulty,
+        )
+    else:  # re_explain
+        next_plan = create_learning_plan(
+            concept,
+            learner_context=learner_context,
+            concept_context=concept_context,
+            reteach_misconception=decision.target_misconception,
+            avoid_explanation_style=plan.explanation_style,
+        )
+
+    lesson = create_visual_lesson(
+        concept,
+        next_plan,
+        explanation_style=decision.new_explanation_style,
+        target_misconception=decision.target_misconception,
+        difficulty=decision.difficulty,
+        adaptation_action=decision.action,
+    )
+    return next_plan, lesson
+
+
+def _trace(
+    decision,
+    plan: LearningPlan,
+    next_plan: LearningPlan | None,
+    next_lesson,
+    prior_context,
+    learner,
+    concept: ConceptAnalysis,
+) -> AdaptationTrace:
+    """Record what changed, and on what evidence.
+
+    Assembled from values already in hand. Nothing is measured, inferred
+    or stored anywhere else; this exists so an adaptation can be
+    inspected and tested rather than taken on trust.
+    """
+    progress = learner.concept_progress.get(concept.concept_id)
+    return AdaptationTrace(
+        action=decision.action,
+        previous_lesson_title=None,
+        next_lesson_title=next_lesson.title if next_lesson else None,
+        previous_explanation_style=plan.explanation_style,
+        next_explanation_style=next_plan.explanation_style if next_plan else None,
+        targeted_misconception=decision.target_misconception,
+        difficulty=decision.difficulty,
+        active_misconceptions_before=(
+            list(prior_context.active_misconceptions) if prior_context else []
+        ),
+        mastery_before=(
+            prior_context.previous_mastery_score if prior_context else None
+        ),
+        mastery_after=progress.mastery_score if progress else None,
     )

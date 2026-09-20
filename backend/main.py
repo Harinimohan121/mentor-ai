@@ -20,6 +20,7 @@ from app.models.learning import (
     LearningSession,
     SubmittedAnswer,
     VisualExplanation,
+    VisualLesson,
     grade_submission,
 )
 from app.orchestration.orchestrator import (
@@ -27,7 +28,8 @@ from app.orchestration.orchestrator import (
     process_assessment_submission,
 )
 from app.models.video import LessonVideo
-from app.services import video_jobs, video_storage
+from app.services import observability, video_jobs, video_storage
+from app.services.evaluation import EvaluationResult, evaluate_visual_lesson
 from app.services.assessment_store import UnknownAssessment
 from app.services.gemini import generate_reply
 from app.services.tts import configure_from_settings
@@ -52,6 +54,30 @@ app.add_middleware(
 # Defaults to the silent stand-in, so a fresh checkout produces silent
 # videos rather than failing to start.
 configure_from_settings()
+
+# Workflow events are emitted through a library logger, which has no
+# handler of its own until something attaches one. Without this they are
+# produced and dropped.
+observability.configure_logging()
+
+
+@app.middleware("http")
+async def correlate_requests(request, call_next):
+    """Tag every event from one request with the same handle.
+
+    Follows the request rather than the thread, so a background render
+    started while handling it inherits the id and the whole workflow —
+    lesson, job, assessment, adaptation, next video — can be read back
+    as one story from the log.
+
+    Observability only. It never reaches the renderer: a video must
+    depend on its lesson and nothing else, and an id that changes per
+    request would make identical lessons produce different bytes.
+    """
+    with observability.correlate() as correlation_id:
+        response = await call_next(request)
+        response.headers["X-Correlation-Id"] = correlation_id
+        return response
 
 
 @app.get("/")
@@ -106,6 +132,39 @@ def video_job(job_id: str):
     if found is None:
         raise HTTPException(status_code=404, detail="No such video job.")
     return found
+
+
+class LessonEvaluationResponse(BaseModel):
+    """A deterministic report on one lesson. Engineering evidence only."""
+
+    subject: str
+    passed: bool
+    summary: str
+    checks: list[dict]
+    metrics: dict
+
+
+@app.post("/evaluation/lesson", response_model=LessonEvaluationResponse)
+def evaluate_lesson(lesson: VisualLesson):
+    """Run the structural checks over a posted VisualLesson.
+
+    A development and dissertation aid, deliberately outside the learning
+    flow: it takes a lesson in the body, touches no learner, reads no
+    stored state and returns only what it could determine from the lesson
+    itself. Nothing here is a quality score — the checks are named facts
+    that held or did not.
+    """
+    report: EvaluationResult = evaluate_visual_lesson(lesson)
+    return LessonEvaluationResponse(
+        subject=report.subject,
+        passed=report.passed,
+        summary=report.summary(),
+        checks=[
+            {"name": c.name, "severity": c.severity, "detail": c.detail}
+            for c in report.checks
+        ],
+        metrics=report.metrics,
+    )
 
 
 class ChatRequest(BaseModel):

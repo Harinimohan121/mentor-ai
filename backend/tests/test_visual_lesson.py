@@ -183,7 +183,8 @@ def install_stubs(concept_name="Binary Search"):
         return explanation()
 
     def _plan(c, learner_context=None, concept_context=None,
-              raise_difficulty_to=None):
+              raise_difficulty_to=None, reteach_misconception=None,
+              avoid_explanation_style=None):
         return plan()
 
     def _lesson(c, p, explanation_style=None, target_misconception=None,
@@ -1052,11 +1053,29 @@ def test_the_browser_round_trip_is_unchanged():
     assert fields["visual_explanation"].annotation is VisualExplanation
 
 
-def test_main_needs_no_visual_lesson_request_model():
-    source = (BACKEND / "main.py").read_text(encoding="utf-8")
-    assert "VisualLesson" not in source, (
-        "the HTTP layer should not have had to learn about the new contract"
-    )
+def test_no_learner_facing_route_carries_a_visual_lesson():
+    """The learning flow's HTTP layer never had to learn the new contract.
+
+    This used to assert that main.py had never heard of VisualLesson at
+    all. The evaluation route added later takes one in its body on
+    purpose — it is a development aid that reports on a lesson handed to
+    it — so the check narrows to the part that still matters: no
+    learner-facing request or response model mentions it, and neither
+    /learn nor /learn/respond touches it.
+    """
+    import ast
+
+    import main
+
+    for name in ("LearnRequest", "RespondRequest"):
+        model = getattr(main, name)
+        annotations = {str(f.annotation) for f in model.model_fields.values()}
+        assert not any("VisualLesson" in a for a in annotations), name
+
+    tree = ast.parse((BACKEND / "main.py").read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name in ("learn", "respond"):
+            assert "VisualLesson" not in ast.unparse(node), node.name
 
 
 def test_main_stayed_http_only():

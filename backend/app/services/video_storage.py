@@ -57,6 +57,24 @@ def video_id_for(lesson: VisualLesson) -> str:
     return f"{safe_video_slug(lesson.title)}-{digest}"
 
 
+def looks_like_mp4(path: Path) -> bool:
+    """Whether a file is plausibly a complete MP4.
+
+    Reads the container signature, not the whole file: an MP4 begins
+    with a box-length word followed by 'ftyp'. This is a structural
+    sanity check, not validation — it says the encoder produced a
+    container, which is what distinguishes a finished render from a
+    truncated one. Decoding it to be sure would cost more than it is
+    worth on every publish.
+    """
+    try:
+        with path.open("rb") as handle:
+            head = handle.read(16)
+    except OSError:
+        return False
+    return b"ftyp" in head
+
+
 class VideoStorage(Protocol):
     """Somewhere finished videos can be put and later fetched."""
 
@@ -104,6 +122,14 @@ class LocalVideoStorage:
             raise ValueError(
                 f"refusing to publish {video_id!r}: the rendered file is "
                 "missing or empty"
+            )
+        if not looks_like_mp4(source):
+            # Cheap, and it catches the case that matters: an encoder
+            # killed part way leaves bytes on disk, and 'the file is not
+            # empty' is not the same claim as 'the file is a video'.
+            raise ValueError(
+                f"refusing to publish {video_id!r}: the rendered file is "
+                "not a readable MP4"
             )
 
         self.root.mkdir(parents=True, exist_ok=True)

@@ -31,7 +31,8 @@ from concurrent.futures import Future, ThreadPoolExecutor
 
 from app.models.learning import VisualLesson
 from app.models.video import VIDEO_FAILED_MESSAGE, LessonVideo
-from app.services import lesson_video, video_storage
+from app.services import lesson_video, observability, video_storage
+from app.services.observability import Timings, event
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +40,42 @@ logger = logging.getLogger(__name__)
 # would slow the first without finishing sooner; a queue of one keeps
 # the machine responsive and the ordering obvious.
 _MAX_WORKERS = 1
+
+
+class IllegalJobTransition(RuntimeError):
+    """A job was asked to move to a state it cannot reach from here."""
+
+
+# The lifecycle, written down rather than implied by control flow.
+#
+#   queued    -> rendering    work started
+#   queued    -> failed       it died before it began
+#   rendering -> ready        the file exists and is complete
+#   rendering -> failed       it did not
+#   failed    -> queued       a deliberate retry: a new submission of a
+#                             lesson whose last attempt failed is allowed
+#                             to try again
+#
+# Everything else is refused. In particular nothing leaves 'ready': a
+# finished video does not un-finish, and a second job must not be able to
+# walk a published URL backwards into 'rendering'.
+_ALLOWED: dict[str, frozenset[str]] = {
+    "queued": frozenset({"rendering", "failed"}),
+    "rendering": frozenset({"ready", "failed"}),
+    "ready": frozenset(),
+    "failed": frozenset({"queued"}),
+}
+
+
+def can_transition(current: str | None, target: str) -> bool:
+    """Whether a job may move from `current` to `target`.
+
+    `None` means the job does not exist yet, and a job may only come
+    into being queued or — when its file is already on disk — ready.
+    """
+    if current is None:
+        return target in ("queued", "ready")
+    return target in _ALLOWED.get(current, frozenset())
 
 
 class VideoJobs:
@@ -67,18 +104,23 @@ class VideoJobs:
 
         with self._lock:
             # Already rendered in an earlier run or an earlier session.
+            existing = self._jobs.get(job_id)
+
+            # Already rendered, here or in an earlier run. A finished
+            # file outranks whatever this process happens to remember.
             if store.exists(job_id):
                 ready = LessonVideo(
                     job_id=job_id,
                     status="ready",
                     video_url=store.url_for(job_id),
                 )
-                self._jobs[job_id] = ready
-                return ready
+                if existing is None or existing.status != "ready":
+                    self._jobs[job_id] = ready
+                return self._jobs[job_id]
 
             # Already asked for. Polling must not enqueue a second render
-            # of the same lesson, and neither must a reload.
-            existing = self._jobs.get(job_id)
+            # of the same lesson, and neither must a reload. A job whose
+            # last attempt failed is allowed to try again.
             if existing is not None and existing.status != "failed":
                 return existing
 
@@ -97,9 +139,12 @@ class VideoJobs:
     def _render(self, job_id: str, lesson: VisualLesson) -> None:
         """Run one render. Never raises: a failure is a status."""
         self._set(job_id, LessonVideo(job_id=job_id, status="rendering"))
+        event(observability.VIDEO_JOB_RENDERING, job_id=job_id)
+        timings = Timings()
 
         try:
-            finished = lesson_video.build_lesson_video(lesson)
+            with timings.measure("render"):
+                finished = lesson_video.build_lesson_video(lesson)
         except Exception:  # noqa: BLE001 - belt and braces; build_ catches too
             logger.exception("render job %s crashed", job_id)
             finished = LessonVideo(
@@ -107,9 +152,36 @@ class VideoJobs:
             )
 
         self._set(job_id, finished)
+        event(
+            observability.VIDEO_JOB_READY if finished.status == "ready"
+            else observability.VIDEO_JOB_FAILED,
+            job_id=job_id, has_audio=finished.has_audio,
+            video_seconds=finished.duration_seconds,
+            **timings.as_fields(),
+        )
 
     def _set(self, job_id: str, value: LessonVideo) -> None:
+        """Move a job to a new state, refusing any move that is not legal.
+
+        Checked rather than assumed. Two threads, a retry and a
+        already-on-disk shortcut all write here, and a silent illegal
+        write is exactly the kind of thing that turns into a URL pointing
+        at nothing.
+        """
         with self._lock:
+            current = self._jobs.get(job_id)
+            if not can_transition(
+                current.status if current else None, value.status
+            ):
+                raise IllegalJobTransition(
+                    f"job {job_id} cannot move from "
+                    f"{current.status if current else 'nothing'!r} to "
+                    f"{value.status!r}"
+                )
+            if value.status == "ready" and not value.video_url:
+                raise IllegalJobTransition(
+                    f"job {job_id} cannot be ready without a video_url"
+                )
             self._jobs[job_id] = value
 
     # -- testing ---------------------------------------------------------
@@ -148,16 +220,22 @@ class InlineVideoJobs(VideoJobs):
         store = video_storage.storage
 
         with self._lock:
+            existing = self._jobs.get(job_id)
             if store.exists(job_id):
                 ready = LessonVideo(
                     job_id=job_id, status="ready",
                     video_url=store.url_for(job_id),
                 )
-                self._jobs[job_id] = ready
-                return ready
-            existing = self._jobs.get(job_id)
+                if existing is None or existing.status != "ready":
+                    self._jobs[job_id] = ready
+                return self._jobs[job_id]
             if existing is not None and existing.status != "failed":
                 return existing
+
+            # Queue it inside the lock, exactly as the pooled runner
+            # does. Rendering enters from 'queued', so skipping this
+            # would make the very first transition an illegal one.
+            self._jobs[job_id] = LessonVideo(job_id=job_id, status="queued")
 
         self._render(job_id, lesson)
         return self.get(job_id)  # type: ignore[return-value]

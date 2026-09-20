@@ -166,7 +166,8 @@ def install_stubs(video=None, fail_video=False):
     )
     orchestrator.create_learning_plan = (
         lambda c, learner_context=None, concept_context=None,
-        raise_difficulty_to=None: plan()
+        raise_difficulty_to=None, reteach_misconception=None,
+        avoid_explanation_style=None: plan()
     )
     orchestrator.create_visual_lesson = (
         lambda c, p, explanation_style=None, target_misconception=None,
@@ -359,7 +360,10 @@ def test_publishing_moves_a_finished_file_into_storage():
     try:
         store = video_storage.storage
         source = directory / "scratch.mp4"
-        source.write_bytes(b"not really a video, but not empty")
+        # A real container signature: publish now refuses anything that is
+        # not plausibly an MP4, which is what stops a truncated render
+        # being served as a finished one.
+        source.write_bytes(b"\x00\x00\x00 ftypisom" + b"x" * 64)
 
         url = store.publish(source, "lesson-abc123")
         assert url == "/videos/lesson-abc123.mp4"
@@ -390,7 +394,7 @@ def test_an_unsafe_id_is_refused_by_storage():
     try:
         store = video_storage.storage
         source = directory / "s.mp4"
-        source.write_bytes(b"x")
+        source.write_bytes(b"\x00\x00\x00 ftypisom" + b"x" * 64)
         for bad in ("../escape", "a/b", "a\\b", "C:evil", "", "-leading"):
             rejects(lambda b=bad: store.publish(source, b),
                     ValueError, "unsafe video id")
@@ -402,7 +406,7 @@ def test_resolve_refuses_everything_that_is_not_a_finished_video():
     directory = temp_storage()
     try:
         store = video_storage.storage
-        (directory / "real-abc.mp4").write_bytes(b"x")
+        (directory / "real-abc.mp4").write_bytes(b"\x00\x00\x00 ftypisom")
 
         assert store.resolve("real-abc.mp4") is not None
 

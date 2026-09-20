@@ -50,11 +50,25 @@ class CompositionError(RuntimeError):
 
 @dataclass(frozen=True)
 class Narration:
-    """A lesson's speech: one clip per scene, and the track they became."""
+    """A lesson's speech: one clip per scene, and the track they became.
+
+    `outcome` distinguishes three situations that all end in a playable
+    video but mean different things to whoever is looking at the logs:
+
+      spoken       every scene, or some of them, actually has a voice
+      unavailable  no voice is configured — the expected state of a
+                   default install, and not a fault
+      failed       a voice was configured and did not work
+
+    Only `is_speech` reaches the API, as `has_audio`. The distinction
+    stays internal because a learner cannot act on it and a provider's
+    reason is not theirs to see.
+    """
 
     clips: dict[str, SpeechClip]
     track: Path | None
     is_speech: bool
+    outcome: str = "unavailable"
 
     def scene_durations(self) -> dict[str, float]:
         """How long each scene must hold to fit its narration."""
@@ -80,12 +94,14 @@ def narrate(
 
     clips: dict[str, SpeechClip] = {}
     spoke = False
+    threw = False
 
     for index, scene in enumerate(lesson.scenes):
         destination = workspace / f"scene-{index:03d}.wav"
         try:
             clip = service.synthesize(scene.narration, destination)
         except Exception:  # noqa: BLE001 - one scene must not sink the rest
+            threw = True
             logger.exception(
                 "narration failed for scene %s; using silence", scene.scene_id
             )
@@ -96,7 +112,19 @@ def narrate(
         clips[scene.scene_id] = clip
         spoke = spoke or clip.is_speech
 
-    return Narration(clips=clips, track=None, is_speech=spoke)
+    if spoke:
+        outcome = "spoken"
+    elif threw:
+        outcome = "failed"
+    else:
+        outcome = "unavailable"
+
+    logger.info(
+        "narration for %r: %s (%d/%d scenes spoken)",
+        lesson.title, outcome,
+        sum(1 for c in clips.values() if c.is_speech), len(clips),
+    )
+    return Narration(clips=clips, track=None, is_speech=spoke, outcome=outcome)
 
 
 def build_track(

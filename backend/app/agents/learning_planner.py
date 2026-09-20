@@ -186,11 +186,63 @@ def _raise_difficulty_block(difficulty: str) -> str:
     )
 
 
+def _reteach_block(
+    misconception: str | None, avoid_style: str | None
+) -> str:
+    """Tell the planner the Adaptation Agent asked for a second attempt.
+
+    The mirror of _raise_difficulty_block, for the other direction. Like
+    that one it sets a direction and leaves the evidence above to decide
+    how to get there: the concept history already lists which styles have
+    been tried and how those attempts were graded, so this only has to
+    say what the decision concluded.
+
+    `avoid_style` is the approach the learner has just worked through
+    without success. Named rather than merely implied, because 'try
+    something different' is advice a planner can follow only if it knows
+    what it is being asked to differ from. It is a reason to change, not
+    a prohibition — a style that preceded mastery on other concepts may
+    still be the right one here, and the evidence above says which.
+    """
+    block = (
+        "\n\nADAPTATION DIRECTION — teach it again, differently"
+        "\nThe Adaptation Agent judged, from the answers this learner just "
+        "gave, that this concept has not landed. Plan a second attempt at "
+        "the SAME concept."
+    )
+    if misconception:
+        block += (
+            "\n- Build the plan around correcting this specific "
+            f"misunderstanding: {misconception}"
+            "\n  Give it a step of its own, early, and make the step "
+            "confront the idea directly rather than restating the concept "
+            "and hoping the point lands on the way past."
+        )
+    if avoid_style:
+        block += (
+            f"\n- The approach already tried was: {avoid_style}. It did not "
+            "work for this learner on this concept, so repeating it is "
+            "unlikely to help. Choose a different one unless the evidence "
+            "above gives a specific reason to keep it."
+        )
+    block += (
+        "\n- Do not simply restate the previous plan in different words. "
+        "A second attempt that teaches the same thing the same way is the "
+        "same attempt."
+        "\n- Do not start further back than the evidence warrants. The "
+        "learner got some of it; rebuilding from nothing wastes what they "
+        "already have."
+    )
+    return block
+
+
 def create_learning_plan(
     concept: ConceptAnalysis,
     learner_context: LearnerContext | None = None,
     concept_context: ConceptLearningContext | None = None,
     raise_difficulty_to: str | None = None,
+    reteach_misconception: str | None = None,
+    avoid_explanation_style: str | None = None,
 ) -> LearningPlan:
     """Ask Gemini to turn a ConceptAnalysis into an ordered teaching plan.
 
@@ -230,6 +282,11 @@ def create_learning_plan(
 
     if raise_difficulty_to is not None:
         prompt += _raise_difficulty_block(raise_difficulty_to)
+
+    if reteach_misconception is not None or avoid_explanation_style is not None:
+        prompt += _reteach_block(
+            reteach_misconception, avoid_explanation_style
+        )
 
     return generate_structured(
         prompt=prompt,

@@ -24,10 +24,18 @@ is, why it matters, the key idea, how it works, a worked example. **Visual**
 plays the same concept as an animation you can pause, step through and
 replay. Then the same five questions either way.
 
-The learner model keeps mastery, misconceptions and which teaching styles have
-worked, so a second session on the same concept resumes rather than restarts,
-and a new concept is pitched using what was learned about *how* this person
-learns — without carrying over what they knew about an unrelated topic.
+The learner model records assessment evidence and concept-specific learning
+history. The adaptation logic uses that evidence to decide whether to
+re-explain or increase difficulty, and the next learning plan and visual
+lesson are generated accordingly — so a second session on the same concept
+resumes rather than restarts, and a new concept is pitched using what was
+learned about *how* this person learns, without carrying over what they knew
+about an unrelated topic.
+
+The thresholds and rules behind those decisions are **heuristic decision rules
+used to adapt the learner experience**. They are not validated educational
+measurements, and nothing here has been shown to improve learning outcomes —
+that would need a controlled study, which this project has not run.
 
 ## Running it
 
@@ -87,9 +95,11 @@ cd backend
 .venv/Scripts/python tests/test_lesson_video.py
 .venv/Scripts/python tests/test_narration.py
 .venv/Scripts/python tests/test_video_jobs.py
+.venv/Scripts/python tests/test_reliability.py
+.venv/Scripts/python tests/test_evaluation.py
 ```
 
-486 tests, none of which call Gemini. The agents are stubbed, and
+561 tests, none of which call Gemini. The agents are stubbed, and
 `tests/no_gemini.py` replaces the one function every route to the API passes
 through, so a test that reaches for the live model fails with *Real Gemini
 calls are forbidden during tests* rather than spending quota.
@@ -202,6 +212,78 @@ else in the codebase. `TTS_PROVIDER` in `backend/.env` selects it:
 **Scene timing follows the measured audio**, not a character count. A
 scene holds for as long as its narration actually takes to say, which is
 why speech is synthesized *before* the frames are laid out.
+
+### Re-teaching is planned, not repeated
+
+When an attempt does not land, the Adaptation Agent decides what should change
+and the **Learning Planner is asked again** — with the learner's record as it
+stands *after* that attempt. It is told which misconception to target and
+which approach has just failed, and the concept history already lists the
+styles tried and how each went. The Visual Explanation Agent then implements
+the new plan.
+
+The renderer is never part of this. It receives a `VisualLesson` and has no
+access to mastery, misconceptions or learner history; a test enforces that by
+reading its imports.
+
+Every adaptation carries a `trace` — the action taken, the style before and
+after, the misconception targeted, mastery before and after — so what changed
+and on what evidence can be inspected rather than taken on trust.
+
+### Failure consistency
+
+The learner model is committed before the next lesson is generated, which
+leaves a window where the evidence is recorded and the generation that follows
+fails. Rather than returning a 500 for a submission that in fact succeeded,
+the outcome says explicitly what happened:
+
+```
+next_lesson.status = generated     a new lesson and video were produced
+                   | not_required  the decision called for no new teaching
+                   | unavailable   it was attempted and failed
+```
+
+The assessment result is valid and committed in all three. A sitting is also
+answered once: the assessment handle is its identity, so a retry replays the
+recorded outcome instead of marking a second attempt.
+
+### Evaluation
+
+Mentor includes deterministic structural and artifact-level checks for lesson
+validity, video validity, adaptation traces and job consistency. These are
+engineering and evaluation infrastructure, **not proof of pedagogical
+effectiveness**.
+
+```python
+from app.services.evaluation import evaluate_visual_lesson, evaluate_video_file
+
+report = evaluate_visual_lesson(lesson)
+report.passed        # nothing failed; warnings do not fail a report
+report.checks        # named observations, each pass / warn / fail
+report.metrics       # counts, never a score
+```
+
+There is deliberately no overall quality number. A lesson with five scenes and
+valid references is not "87/100", and inventing a figure would dress an
+assertion up as a measurement. `POST /evaluation/lesson` runs the same checks
+over a posted lesson; it touches no learner data and is not part of the
+learning flow.
+
+### Observability
+
+Workflow events go to the `mentor.events` logger, tagged with a per-request
+correlation id so one learner's journey — lesson, video job, assessment,
+adaptation, next video — can be read back as one sequence:
+
+```
+INFO:  LEARNING_REQUEST_STARTED correlation_id='0089ad00eaa9' learner_id='L001'
+INFO:  CONCEPT_ANALYZED         correlation_id='0089ad00eaa9' concept_id='binary_search'
+INFO:  VIDEO_JOB_READY          correlation_id='0089ad00eaa9' has_audio=True render_seconds=11.4
+```
+
+API keys, prompts, model responses, narration text, learner answers and file
+paths are dropped rather than redacted. The correlation id never reaches the
+renderer: a video must depend on its lesson and nothing else.
 
 ### Asynchronous rendering
 

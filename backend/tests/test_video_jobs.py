@@ -407,7 +407,8 @@ def install_agent_stubs():
     )
     orchestrator.create_learning_plan = (
         lambda c, learner_context=None, concept_context=None,
-        raise_difficulty_to=None: LearningPlan(
+        raise_difficulty_to=None, reteach_misconception=None,
+        avoid_explanation_style=None: LearningPlan(
             steps=["one"], explanation_style="visual", estimated_steps=1)
     )
     orchestrator.create_visual_lesson = (

@@ -1257,6 +1257,79 @@ class LearningSession(BaseModel):
     )
 
 
+class NextLessonState(BaseModel):
+    """Whether the teaching that follows an attempt was actually produced.
+
+    This field exists because of a real failure mode. The learner model
+    is committed before the next lesson is generated — deliberately, so
+    the re-plan reads the attempt that triggered it — which leaves a
+    window where the evidence is recorded and the generation that
+    follows fails. Returning a 500 there would tell the client the
+    submission failed when in fact it succeeded and was written down,
+    and a retry would record the attempt twice.
+
+    So the outcome says explicitly which of three things happened. The
+    assessment result is valid and committed in all of them.
+    """
+
+    status: Literal["generated", "not_required", "unavailable"] = Field(
+        description=(
+            "generated = a new lesson and video were produced; "
+            "not_required = the decision called for no new teaching "
+            "(move_to_next, reassess); unavailable = generation was "
+            "attempted and failed, and the recorded result still stands"
+        )
+    )
+    reason: str | None = Field(
+        default=None,
+        description=(
+            "A short, learner-safe sentence when status is 'unavailable'. "
+            "Never a traceback, a path, or a provider message."
+        ),
+    )
+
+
+# What a learner is told when the follow-up lesson could not be built.
+# Their result is safe; only the next explanation is missing.
+NEXT_LESSON_UNAVAILABLE = (
+    "Your answers were marked and saved, but Mentor could not prepare the "
+    "next explanation just now. You can try this concept again."
+)
+
+
+class AdaptationTrace(BaseModel):
+    """What changed between the lesson just taught and the one that follows.
+
+    Structured metadata rather than analytics: it is the smallest thing
+    that makes an adaptation observable, testable and explainable without
+    a database. Every field is already known at the moment the decision
+    is carried out; nothing here is measured or inferred.
+    """
+
+    action: Literal[
+        "re_explain", "increase_difficulty", "move_to_next", "reassess"
+    ]
+    previous_lesson_title: str | None = None
+    next_lesson_title: str | None = None
+    previous_explanation_style: str | None = None
+    next_explanation_style: str | None = None
+    targeted_misconception: str | None = Field(
+        default=None,
+        description=(
+            "INTERNAL — the misconception the next lesson was built to "
+            "address. Present so adaptation can be inspected and tested; "
+            "never rendered to a learner."
+        ),
+    )
+    difficulty: str | None = None
+    active_misconceptions_before: list[str] = Field(
+        default_factory=list,
+        description="INTERNAL — open misconceptions as they stood before this attempt",
+    )
+    mastery_before: float | None = None
+    mastery_after: float | None = None
+
+
 class AdaptationOutcome(BaseModel):
     """What the orchestrator hands back once the learner has submitted.
 
@@ -1307,5 +1380,21 @@ class AdaptationOutcome(BaseModel):
             "The video of next_visual_lesson. Null whenever there is no "
             "new lesson to render — move_to_next and reassess produce no "
             "teaching content, so they produce no video either."
+        ),
+    )
+    next_lesson: NextLessonState = Field(
+        default_factory=lambda: NextLessonState(status="not_required"),
+        description=(
+            "Why next_visual_lesson is or is not present. Distinguishes "
+            "'the decision called for nothing' from 'it was attempted and "
+            "failed', which the null alone cannot."
+        ),
+    )
+    trace: AdaptationTrace | None = Field(
+        default=None,
+        description=(
+            "What changed between this lesson and the next one, and on "
+            "what evidence. For inspection and evaluation; the learner "
+            "interface does not render it."
         ),
     )

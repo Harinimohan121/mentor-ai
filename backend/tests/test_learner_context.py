@@ -244,7 +244,8 @@ def install_stubs(concept_name="Heap"):
         return fake_explanation(concept.concept)
 
     def _plan(concept, learner_context=None, concept_context=None,
-              raise_difficulty_to=None):
+              raise_difficulty_to=None, reteach_misconception=None,
+              avoid_explanation_style=None):
         captured["plan_concept"] = concept
         captured["plan_context"] = learner_context
         captured["plan_concept_context"] = concept_context
@@ -3080,8 +3081,11 @@ def test_re_explain_works_without_a_new_explanation_style():
     assert outcome.next_visual_explanation is not None
     assert captured["visual_style"] is None
     assert captured["visual_target"] == SORTEDNESS_LONG
-    # the plan still reaches the agent, so its style still applies
-    assert captured["visual_plan"].explanation_style == "diagram-driven"
+    # A plan still reaches the agent and its style still applies — it is
+    # now the re-plan's style rather than the original's, because
+    # re_explain asks the Planner again.
+    assert captured["visual_plan"] is captured["plans_built"][-1]
+    assert captured["visual_plan"].explanation_style
 
     prompt = visual_prompt(fake_plan(), target_misconception=SORTEDNESS_LONG,
                            adaptation_action="re_explain")
@@ -3132,12 +3136,27 @@ def test_increase_difficulty_asks_the_planner_for_a_new_plan():
     assert captured["plan_raise_to"] == "intermediate"
 
 
-def test_re_explain_does_not_re_plan():
-    """Test 2 — the re-explanation path is untouched."""
+def test_re_explain_re_plans_against_the_attempt_that_caused_it():
+    """Test 2 — re-explaining now asks the Planner what to do differently.
+
+    This test used to assert the opposite: that re_explain reused the
+    original plan and only passed a style and a misconception to the
+    Visual Explanation Agent. That left the agent implementing steps
+    written before the learner got anything wrong. The Planner owns how
+    a concept is taught, so it is the Planner that is asked — with the
+    learner's record as it stands after the attempt.
+    """
     reset()
     respond_with(fake_decision(action="re_explain", style="contrast-driven"))
-    assert captured["plan_calls"] == 1, "re_explain must reuse the plan"
-    assert captured["plan_raise_to"] is None
+
+    assert captured["plan_calls"] == 2, "re_explain must ask for a new plan"
+    assert captured["plan_raise_to"] is None, "it is not a harder lesson"
+    assert captured["plan_context"] is not None, "learner-wide evidence reaches it"
+    assert captured["plan_concept_context"] is not None, (
+        "the concept's own history reaches it"
+    )
+    # and the new plan, not the old one, is what gets taught
+    assert captured["visual_plan"] is captured["plans_built"][-1]
     assert captured["visual_style"] == "contrast-driven"
     assert captured["visual_action"] == "re_explain"
 
