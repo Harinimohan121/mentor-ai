@@ -42,6 +42,7 @@ from app.models.learning import (
     grade_submission,
 )
 from app.services.assessment_store import get_assessment, store_assessment
+from app.services.lesson_video import request_lesson_video
 from app.services.learner_model import (
     build_concept_context,
     build_learner_context,
@@ -96,6 +97,12 @@ def build_learning_session(learner_id: str, prompt: str) -> LearningSession:
     visual_lesson = create_visual_lesson(concept, plan)
     visual_explanation = visual_lesson.for_frames()
 
+    # The lesson is already written, so the video is made from it rather
+    # than by asking anything to generate one. This never raises: a
+    # lesson whose video fails is still a lesson, and the learner gets
+    # the explanation, the frames and the assessment regardless.
+    video = request_lesson_video(visual_lesson)
+
     # Deliberately the projection, not the lesson. The assessment prompt
     # already carries the concept, the plan and the written explanation;
     # adding the full scene graph would multiply its size for questions
@@ -118,6 +125,7 @@ def build_learning_session(learner_id: str, prompt: str) -> LearningSession:
         plan=plan,
         visual_explanation=visual_explanation,
         visual_lesson=visual_lesson,
+        video=video,
         assessment=assessment.for_learner(assessment_id),
         learner_context=learner_context,
         concept_context=concept_context,
@@ -230,8 +238,14 @@ def process_assessment_submission(
 
     # Projected in one place for both branches, so the re-teaching path
     # and the harder path cannot drift apart in how they are rendered.
+    # A new lesson gets a new video; the two actions that teach nothing
+    # get neither, which is why this is guarded rather than
+    # unconditional — rendering a video nobody will be shown is pure
+    # cost.
+    next_video = None
     if next_visual_lesson is not None:
         next_visual_explanation = next_visual_lesson.for_frames()
+        next_video = request_lesson_video(next_visual_lesson)
 
     return AdaptationOutcome(
         review=review,
@@ -240,4 +254,5 @@ def process_assessment_submission(
         learner=learner,
         next_visual_explanation=next_visual_explanation,
         next_visual_lesson=next_visual_lesson,
+        next_video=next_video,
     )

@@ -117,12 +117,34 @@ export interface ConceptLearningContext {
   previous_adaptation_actions: AdaptationAction[];
 }
 
+export type VideoStatus = "queued" | "rendering" | "ready" | "failed";
+
+/**
+ * The video of a lesson, in whatever state it is in.
+ *
+ * One shape for every state, so there is one thing to render and one
+ * field to branch on. `video_url` is a path on the API, never a
+ * filesystem path — resolve it with `videoSrc()` before giving it to a
+ * <video> element.
+ */
+export interface LessonVideo {
+  job_id: string;
+  status: VideoStatus;
+  video_url: string | null;
+  duration_seconds: number | null;
+  has_audio: boolean;
+  error: string | null;
+}
+
 /** Response of POST /learn */
 export interface LearningSession {
   concept: ConceptAnalysis;
   explanation: ConceptExplanation;
   plan: LearningPlan;
   visual_explanation: VisualExplanation;
+  /** The semantic lesson the video and the frames both came from. */
+  visual_lesson: unknown | null;
+  video: LessonVideo | null;
   assessment: LearnerAssessment;
   learner_context: LearnerContext;
   concept_context: ConceptLearningContext | null;
@@ -191,6 +213,8 @@ export interface AdaptationOutcome {
   decision: AdaptationDecision;
   learner: LearnerProfile;
   next_visual_explanation: VisualExplanation | null;
+  /** Null whenever the decision produced no new teaching content. */
+  next_video: LessonVideo | null;
 }
 
 /** Request body of POST /learn */

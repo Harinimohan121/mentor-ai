@@ -957,12 +957,24 @@ def test_the_orchestrator_holds_no_rendering_logic():
         assert banned not in source, f"orchestrator references {banned}"
 
 
-def test_learn_does_not_generate_video():
-    """§27 — a lesson request must not start an encode."""
-    source = (Path(video_renderer.__file__).parents[2]
-              / "main.py").read_text(encoding="utf-8")
-    for banned in ("video_renderer", "render_visual_lesson", "generated_videos"):
-        assert banned not in source, f"main.py references {banned}"
+def test_main_does_no_rendering_of_its_own():
+    """The HTTP layer serves videos; it never makes one.
+
+    This used to assert that main.py had never heard of video at all,
+    which held while rendering was not part of the product flow. It now
+    serves finished files, so the check is narrower and the part that
+    still matters: no rendering call, no frame loop, no encoder, and no
+    filesystem path built by hand.
+    """
+    main_py = Path(video_renderer.__file__).parents[2] / "main.py"
+    code = code_without_prose(main_py)
+    for banned in ("render_visual_lesson", "iter_frames", "VideoRenderConfig",
+                   "imageio", "ffmpeg", "Path(", "generated_videos"):
+        assert banned not in code, f"main.py does rendering work: {banned}"
+
+    # It reaches storage through the service, which is what keeps path
+    # handling and traversal defence in one place.
+    assert "video_storage.storage.resolve" in code
 
 
 def test_the_visual_agent_knows_nothing_about_rendering():

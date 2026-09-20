@@ -17,6 +17,8 @@ import { LearningModeChoice } from "./components/LearningModeChoice";
 import type { LearningMode } from "./components/LearningModeChoice";
 import { LearningPlanView } from "./components/LearningPlanView";
 import { MentorUnderstands } from "./components/MentorUnderstands";
+import { VideoLessonView } from "./components/VideoLessonView";
+import { useLessonVideo } from "./components/useLessonVideo";
 import { VisualExplanationView } from "./components/VisualExplanationView";
 
 /**
@@ -46,6 +48,11 @@ export default function App() {
   // Null until the learner picks — that is what makes it their choice.
   const [mode, setMode] = useState<LearningMode | null>(null);
 
+  // Visual mode plays the rendered video by default. A learner can drop
+  // to the interactive frames — same lesson, stepped by hand — and a
+  // failed render sends them there automatically.
+  const [preferInteractive, setPreferInteractive] = useState(false);
+
   const [answers, setAnswers] = useState<Record<number, OptionId>>({});
   const [submitting, setSubmitting] = useState(false);
   const [outcome, setOutcome] = useState<AdaptationOutcome | null>(null);
@@ -59,6 +66,7 @@ export default function App() {
     setOutcome(null);
     setAnswers({});
     setMode(null);
+    setPreferInteractive(false);
     setShowingNext(false);
     setSession(null);
     setPhase("loading");
@@ -129,10 +137,17 @@ export default function App() {
     setOutcome(null);
     setAnswers({});
     setMode(null);
+    setPreferInteractive(false);
     setShowingNext(false);
     setRequest("");
     setError(null);
   }
+
+  // Both videos are followed until they settle. The hooks run on
+  // every render, so they cannot sit inside the JSX branches that
+  // decide which one is on screen.
+  const sessionVideo = useLessonVideo(session?.video ?? null);
+  const adaptedVideo = useLessonVideo(outcome?.next_video ?? null);
 
   const nextExplanation = outcome?.next_visual_explanation ?? null;
   const nextIsHarder = outcome?.decision.action === "increase_difficulty";
@@ -203,6 +218,11 @@ export default function App() {
 
                 {mode === "text" ? (
                   <ConceptExplanationView explanation={session.explanation} />
+                ) : sessionVideo && !preferInteractive ? (
+                  <VideoLessonView
+                    video={sessionVideo}
+                    onUseInteractive={() => setPreferInteractive(true)}
+                  />
                 ) : (
                   <VisualExplanationView
                     explanation={session.visual_explanation}
@@ -252,11 +272,19 @@ export default function App() {
                       ? "Mentor's harder explanation"
                       : "Mentor's next explanation"}
                   </p>
-                  {/* The same player, whatever produced the explanation. */}
-                  <VisualExplanationView
-                    explanation={nextExplanation}
-                    resetKey={`next-${nextExplanation.title}`}
-                  />
+                  {/* The adapted lesson gets its own video. The same two
+                      components serve it, whichever action produced it. */}
+                  {adaptedVideo && !preferInteractive ? (
+                    <VideoLessonView
+                      video={adaptedVideo}
+                      onUseInteractive={() => setPreferInteractive(true)}
+                    />
+                  ) : (
+                    <VisualExplanationView
+                      explanation={nextExplanation}
+                      resetKey={`next-${nextExplanation.title}`}
+                    />
+                  )}
                 </section>
               )}
 

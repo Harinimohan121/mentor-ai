@@ -269,17 +269,32 @@ def scene_duration(scene: LessonScene, config: VideoRenderConfig) -> float:
 
 
 def build_timeline(
-    lesson: VisualLesson, config: VideoRenderConfig
+    lesson: VisualLesson,
+    config: VideoRenderConfig,
+    narration_seconds: dict[str, float] | None = None,
 ) -> tuple[SceneTiming, ...]:
     """The whole lesson as durations, in scene order.
+
+    `narration_seconds` maps scene_id to the measured length of that
+    scene's spoken narration. When it is supplied, a scene holds for as
+    long as its narration actually takes — the character-count estimate
+    was only ever a stand-in for this, and is used for a scene the
+    mapping does not cover. A short line still gets the configured
+    minimum, so a three-word scene is not a flash.
 
     The first scene has no fade in: there is nothing to fade from, and
     opening on a blank canvas would waste the viewer's first half second.
     """
+    measured = narration_seconds or {}
+
     return tuple(
         SceneTiming(
             scene_id=scene.scene_id,
-            hold_seconds=scene_duration(scene, config),
+            hold_seconds=(
+                max(config.min_scene_seconds, measured[scene.scene_id])
+                if scene.scene_id in measured
+                else scene_duration(scene, config)
+            ),
             fade_in_seconds=0.0 if index == 0 else config.fade_seconds,
         )
         for index, scene in enumerate(lesson.scenes)
@@ -287,12 +302,14 @@ def build_timeline(
 
 
 def total_duration(
-    lesson: VisualLesson, config: VideoRenderConfig
+    lesson: VisualLesson,
+    config: VideoRenderConfig,
+    narration_seconds: dict[str, float] | None = None,
 ) -> float:
     """Wall-clock length of the finished video."""
     return sum(
         timing.hold_seconds + timing.fade_in_seconds
-        for timing in build_timeline(lesson, config)
+        for timing in build_timeline(lesson, config, narration_seconds)
     )
 
 

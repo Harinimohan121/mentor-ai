@@ -17,6 +17,7 @@ from app.models.learner import (
     LearnerContext,
     LearnerProfile,
 )
+from app.models.video import LessonVideo
 
 
 class ConceptAnalysis(BaseModel):
@@ -1219,10 +1220,19 @@ class LearningSession(BaseModel):
     visual_lesson: VisualLesson | None = Field(
         default=None,
         description=(
-            "The full semantic lesson the frames were projected from. "
-            "Carried so a later renderer has the richer description to "
-            "work from; nothing renders it yet, and the frontend ignores "
-            "it. Optional so the contract stays additive."
+            "The full semantic lesson the frames and the video were both "
+            "produced from. Carried so the richer description is "
+            "available to anything that needs it. Optional so the "
+            "contract stays additive."
+        ),
+    )
+    video: LessonVideo | None = Field(
+        default=None,
+        description=(
+            "The rendered video of visual_lesson, or the reason there "
+            "isn't one. Null only if video production was not attempted. "
+            "A lesson whose video failed is still a complete lesson — the "
+            "explanation, plan and assessment do not depend on it."
         ),
     )
     assessment: LearnerAssessment = Field(
@@ -1289,5 +1299,13 @@ class AdaptationOutcome(BaseModel):
             "The semantic lesson next_visual_explanation was projected "
             "from, carried for the same reason it is on LearningSession. "
             "Null whenever next_visual_explanation is."
+        ),
+    )
+    next_video: LessonVideo | None = Field(
+        default=None,
+        description=(
+            "The video of next_visual_lesson. Null whenever there is no "
+            "new lesson to render — move_to_next and reassess produce no "
+            "teaching content, so they produce no video either."
         ),
     )

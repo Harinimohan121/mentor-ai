@@ -31,6 +31,13 @@ class Settings:
         if origin.strip()
     ]
 
+    # Which voice narrates a lesson video.
+    #   silent  correctly timed silence — the default, and what tests use
+    #   system  the operating system's own voice, via pyttsx3 if installed
+    # A hosted provider would be a third value and an adapter in
+    # services/tts.py; no key belongs here, only the choice.
+    tts_provider: str = os.environ.get("TTS_PROVIDER", "silent")
+
     def validate(self) -> None:
         if not self.gemini_api_key:
             raise RuntimeError(

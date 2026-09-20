@@ -718,7 +718,11 @@ def render_transition_frame(
 # the frame sequence
 # --------------------------------------------------------------------------
 
-def iter_frames(lesson: VisualLesson, config: VideoRenderConfig):
+def iter_frames(
+    lesson: VisualLesson,
+    config: VideoRenderConfig,
+    narration_seconds: dict[str, float] | None = None,
+):
     """Yield every frame of the lesson, in order.
 
     Layout happens eagerly, here, before the generator is returned. That
@@ -732,7 +736,7 @@ def iter_frames(lesson: VisualLesson, config: VideoRenderConfig):
     than one in memory.
     """
     layouts = layout_lesson(lesson, config)
-    timeline = build_timeline(lesson, config)
+    timeline = build_timeline(lesson, config, narration_seconds)
     return _generate_frames(lesson.title, layouts, timeline, config)
 
 
@@ -762,13 +766,17 @@ def _generate_frames(
         previous = layout
 
 
-def frame_count(lesson: VisualLesson, config: VideoRenderConfig) -> int:
+def frame_count(
+    lesson: VisualLesson,
+    config: VideoRenderConfig,
+    narration_seconds: dict[str, float] | None = None,
+) -> int:
     """How many frames the lesson will produce, without producing them."""
     return sum(
         config.frames_for(timing.hold_seconds)
         + (config.frames_for(timing.fade_in_seconds)
            if timing.fade_in_seconds > 0 else 0)
-        for timing in build_timeline(lesson, config)
+        for timing in build_timeline(lesson, config, narration_seconds)
     )
 
 
@@ -816,6 +824,7 @@ def render_visual_lesson(
     lesson: VisualLesson,
     output_path: str | Path | None = None,
     config: VideoRenderConfig | None = None,
+    narration_seconds: dict[str, float] | None = None,
 ) -> str:
     """Render a validated VisualLesson to an MP4 and return its path.
 
@@ -852,7 +861,7 @@ def render_visual_lesson(
 
     # Before the encoder is opened, so an unsupported element kind leaves
     # no file behind.
-    frames = iter_frames(lesson, config)
+    frames = iter_frames(lesson, config, narration_seconds)
 
     writer = write_frames(
         str(destination),

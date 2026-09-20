@@ -52,6 +52,7 @@ from app.models.learning import (
     validate_assessment_result,
     validate_concept_explanation,
 )
+from app.models.video import LessonVideo
 from app.orchestration import orchestrator
 from app.services import assessment_store, learner_model
 from app.services.learner_model import (
@@ -292,6 +293,15 @@ def install_stubs(concept_name="Heap"):
         captured["adapt_concept_context"] = concept_context
         return captured.get("stub_decision", fake_decision())
 
+    def _video(lesson):
+        captured["video_calls"] = captured.get("video_calls", 0) + 1
+        captured["video_lesson"] = lesson
+        return LessonVideo(
+            job_id="stub-video", status="ready",
+            video_url="/videos/stub-video.mp4", duration_seconds=4.0,
+        )
+
+    orchestrator.request_lesson_video = _video
     orchestrator.analyze_concept = _analyze
     orchestrator.create_concept_explanation = _explain
     orchestrator.create_learning_plan = _plan

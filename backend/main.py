@@ -1,5 +1,6 @@
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from app.agents.adaptation import decide_adaptation
@@ -25,8 +26,11 @@ from app.orchestration.orchestrator import (
     build_learning_session,
     process_assessment_submission,
 )
+from app.models.video import LessonVideo
+from app.services import video_jobs, video_storage
 from app.services.assessment_store import UnknownAssessment
 from app.services.gemini import generate_reply
+from app.services.tts import configure_from_settings
 
 app = FastAPI(
     title="Mentor AI",
@@ -44,12 +48,64 @@ app.add_middleware(
     allow_headers=["Content-Type"],
 )
 
+# Choose the narrator once, from configuration, rather than per render.
+# Defaults to the silent stand-in, so a fresh checkout produces silent
+# videos rather than failing to start.
+configure_from_settings()
+
 
 @app.get("/")
 def root():
     return {
         "message": "Mentor AI backend is running!"
     }
+
+
+@app.get("/videos/{filename}")
+def video(filename: str):
+    """Serve one rendered lesson video.
+
+    Deliberately a route rather than a StaticFiles mount. A mount serves
+    whatever is under a directory and trusts the path it is given; this
+    hands the name to the storage layer, which will only return a file
+    when the name is a bare generated id, the resolved path is still
+    inside its own directory, and the file exists. Everything else is a
+    404 — including a traversal attempt, which gets the same answer as a
+    typo so nothing is learned from the difference.
+
+    Nothing outside generated_videos is reachable: source, .env, tests
+    and temporary files are not under a mount because there is no mount.
+    """
+    path = video_storage.storage.resolve(filename)
+    if path is None:
+        raise HTTPException(status_code=404, detail="No such video.")
+
+    return FileResponse(
+        path,
+        media_type="video/mp4",
+        # Inline so the browser plays it in the page rather than
+        # offering a download.
+        headers={"Content-Disposition": f'inline; filename="{path.name}"'},
+    )
+
+
+@app.get("/video-jobs/{job_id}", response_model=LessonVideo)
+def video_job(job_id: str):
+    """How a lesson's video is getting on.
+
+    The browser polls this while a job is queued or rendering and stops
+    as soon as it is ready or failed. Nothing here starts work: asking
+    about a job is not asking for one, so polling can never cause a
+    render.
+
+    A failed job answers 200 with status 'failed', not an error status —
+    the question 'how is it going' was answered successfully, and the
+    answer is bad news. Only an unknown handle is a 404.
+    """
+    found = video_jobs.jobs.get(job_id)
+    if found is None:
+        raise HTTPException(status_code=404, detail="No such video job.")
+    return found
 
 
 class ChatRequest(BaseModel):

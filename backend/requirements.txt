@@ -8,11 +8,14 @@ google-genai
 h11==0.16.0
 httpcore2==2.12.0
 httpx2==2.12.0
+httpx==0.28.1
 idna==3.19
 # Video rendering. imageio-ffmpeg ships its own ffmpeg binary, so nothing
 # has to be installed on the machine; Pillow draws the frames. MoviePy is
 # deliberately absent — every frame is composed here, so its clip layer
-# (and numpy, proglog, tqdm behind it) would buy nothing.
+# (and numpy, proglog, tqdm behind it) would buy nothing. Audio is
+# concatenated with the standard library's wave module and muxed by the
+# same ffmpeg, so narration adds no dependency either.
 imageio-ffmpeg==0.6.0
 jiter==0.16.0
 openai==3.8.0
@@ -20,6 +23,10 @@ Pillow==12.3.0
 pydantic==2.13.4
 pydantic_core==2.46.4
 python-dotenv==1.2.3
+# Optional. Narration through the operating system's own voice — no key,
+# no quota, no network. Without it TTS_PROVIDER=system falls back to the
+# silent stand-in and lessons render without sound.
+pyttsx3==2.100
 sniffio==1.3.1
 starlette==1.6.0
 truststore==0.10.4

@@ -11,6 +11,7 @@ import type {
   AdaptationOutcome,
   LearningSession,
   LearnRequest,
+  LessonVideo,
   RespondRequest,
 } from "./types";
 
@@ -108,6 +109,39 @@ export function submitAssessment(
     request,
     "We couldn't evaluate your answers. Please try again.",
   );
+}
+
+/**
+ * Ask how a lesson's video is getting on.
+ *
+ * Asking is not requesting: this never causes a render, so polling it
+ * is safe. It returns null rather than throwing when the job is unknown
+ * — usually a server restart — so the caller can stop waiting instead of
+ * showing an error for something the learner cannot act on.
+ */
+export async function fetchVideoJob(
+  jobId: string,
+): Promise<LessonVideo | null> {
+  try {
+    const response = await fetch(`${BASE_URL}/video-jobs/${encodeURIComponent(jobId)}`);
+    if (!response.ok) return null;
+    return (await response.json()) as LessonVideo;
+  } catch (cause) {
+    console.error(`Mentor API unreachable while polling job ${jobId}`, cause);
+    return null;
+  }
+}
+
+/**
+ * Turn the API's video path into something a <video> element can load.
+ *
+ * The backend returns a path rather than a full URL, because where it is
+ * serving from is not its business to guess. This is the only place the
+ * two are joined, so moving videos to another host later is a change
+ * here and nowhere else.
+ */
+export function videoSrc(videoUrl: string): string {
+  return videoUrl.startsWith("http") ? videoUrl : `${BASE_URL}${videoUrl}`;
 }
 
 export const apiBaseUrl = BASE_URL;
