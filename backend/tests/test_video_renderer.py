@@ -994,12 +994,35 @@ def test_the_layout_module_draws_nothing():
     assert imports == {"dataclasses", "app.models.learning"}, imports
 
 
-def test_the_frontend_is_untouched_by_this_phase():
+def test_the_frontend_never_builds_a_video_path_of_its_own():
+    """The browser plays the URL it was given, and cannot name a file.
+
+    This began life as "the frontend is untouched by this phase", which
+    was true while rendering was purely a backend concern and stopped
+    being true the moment the frontend gained a player. What it was
+    really protecting survives intact and is worth keeping: the browser
+    knows nothing about where videos live. It has no extension, no
+    directory and no naming scheme, so it cannot ask for a file the
+    storage layer did not publish — which is what keeps traversal
+    defence in one place on the server.
+
+    Test sources are excluded: a fixture URL is data about the contract,
+    not the application assembling a path.
+    """
     frontend = Path(video_renderer.__file__).parents[3] / "frontend" / "src"
     for path in frontend.rglob("*.ts*"):
+        if "test" in path.parts or path.name.endswith(".test.ts"):
+            continue
         text = path.read_text(encoding="utf-8")
-        assert "mp4" not in text.lower(), path.name
-        assert "VisualLesson" not in text, path.name
+        assert ".mp4" not in text.lower(), f"{path.name} names a video file"
+        assert "generated_videos" not in text, f"{path.name} knows the store"
+
+    api = frontend / "api" / "mentorApi.ts"
+    player = frontend / "components" / "VideoLessonView.tsx"
+    # One place joins the API's path to an origin, and the player only
+    # ever hands it what the backend sent.
+    assert "videoSrc" in api.read_text(encoding="utf-8")
+    assert "videoSrc(video.video_url)" in player.read_text(encoding="utf-8")
 
 
 # --------------------------------------------------------------------------
@@ -1501,9 +1524,11 @@ def test_the_guard_also_blocks_an_agents_own_imported_reference():
 
 if __name__ == "__main__":
     # Close the route to the live API before a single test runs.
-    from no_gemini import install
+    from no_database import install as close_database
+    from no_gemini import install as close_gemini
 
-    install()
+    close_gemini()
+    close_database()
 
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     failures = 0

@@ -3,14 +3,21 @@ import type { ReactNode } from "react";
 /**
  * The frame every screen sits in. No navigation: there is one thing to
  * do here, and a menu would only get between the learner and it.
+ *
+ * The signed-in learner is named by email, which is what they typed and
+ * what they will recognise. Their user id is a UUID that means nothing
+ * to them and is the key every row is stored under — it belongs in the
+ * developer panel, not in the header.
  */
 
 interface Props {
-  learnerId: string | null;
+  /** The signed-in learner's email, or null when nobody is. */
+  account: string | null;
+  onSignOut?: () => void;
   children: ReactNode;
 }
 
-export function AppShell({ learnerId, children }: Props) {
+export function AppShell({ account, onSignOut, children }: Props) {
   return (
     <div className="shell">
       <header className="topbar">
@@ -18,10 +25,14 @@ export function AppShell({ learnerId, children }: Props) {
           <span className="brand-mark">MENTOR</span>
           <span className="brand-sub">Adaptive Visual Learning</span>
         </div>
-        {learnerId && (
+        {account && (
           <div className="learner-tag">
-            <span>Learner</span>
-            <code>{learnerId}</code>
+            <span className="account-email">{account}</span>
+            {onSignOut && (
+              <button type="button" className="text-btn" onClick={onSignOut}>
+                Sign out
+              </button>
+            )}
           </div>
         )}
       </header>

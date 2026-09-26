@@ -240,9 +240,11 @@ def test_out_of_range_score_is_clamped_not_crashed():
 
 if __name__ == "__main__":
     # Close the route to the live API before a single test runs.
-    from no_gemini import install
+    from no_database import install as close_database
+    from no_gemini import install as close_gemini
 
-    install()
+    close_gemini()
+    close_database()
 
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     failures = 0

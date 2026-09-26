@@ -1,4 +1,7 @@
-from fastapi import FastAPI, HTTPException
+import logging
+from contextlib import asynccontextmanager
+
+from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
@@ -23,22 +26,76 @@ from app.models.learning import (
     VisualLesson,
     grade_submission,
 )
+from app.auth import AuthenticatedUser, get_current_user
+from app.db import video_job_repo
+from app.db.session import configure as configure_database
+from app.db.session import is_configured as database_configured
+from app.models.video import LessonVideo
 from app.orchestration.orchestrator import (
     build_learning_session,
     process_assessment_submission,
 )
-from app.models.video import LessonVideo
-from app.services import observability, video_jobs, video_storage
-from app.services.evaluation import EvaluationResult, evaluate_visual_lesson
+from app.services import (
+    assessment_store,
+    learner_model,
+    observability,
+    video_jobs,
+    video_storage,
+)
 from app.services.assessment_store import UnknownAssessment
+from app.services.evaluation import EvaluationResult, evaluate_visual_lesson
 from app.services.gemini import generate_reply
 from app.services.tts import configure_from_settings
 
+logger = logging.getLogger("mentor.api")
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    """Connect, install the persistent stores, and settle dead jobs.
+
+    Running without a database is still supported and still tested: the
+    stores stay in memory and the project behaves exactly as it did
+    before this phase. What changes when DATABASE_URL is set is where a
+    learner's progress goes, not what happens to it.
+
+    The reconciliation matters more than it looks. A row saying
+    'rendering' does not keep a Python thread alive — the render died
+    with the process that was running it — so anything still queued or
+    rendering at startup is marked failed. That is both true and a
+    transition the job state machine already allows, and it means a
+    learner is told their video did not arrive instead of watching a
+    status that can never change again.
+    """
+    if not database_configured():
+        logger.warning(
+            "DATABASE_URL is not set: learner progress will be kept in "
+            "memory and lost when this process stops"
+        )
+    else:
+        configure_database()
+        learner_model.use_store(learner_model.DatabaseLearnerStore())
+        assessment_store.use_store(assessment_store.DatabaseAssessmentStore())
+        settled = video_job_repo.reconcile_interrupted()
+        logger.info(
+            "persistence ready; %d interrupted video job(s) settled", settled
+        )
+
+    yield
+
+
 app = FastAPI(
+    lifespan=lifespan,
     title="Mentor AI",
     description="Multi-Agent AI Platform for Adaptive Visual Learning",
-    version="0.1.0"
+    version="0.2.0",
 )
+
+# Every learning route below depends on this. Written once, at the
+# router, so that protecting a route is not something each handler has
+# to remember to do — and so that reading this file tells you which
+# routes are public, because those are the ones that say nothing.
+AUTHENTICATED = Depends(get_current_user)
 
 # The frontend is served from its own dev-server origin, so without this
 # the browser refuses every call to this API. Origins come from config so
@@ -47,7 +104,14 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origins,
     allow_methods=["GET", "POST"],
-    allow_headers=["Content-Type"],
+    # Authorization is not a CORS-safelisted request header, so a
+    # browser will not send the bearer token unless it is named here.
+    allow_headers=["Content-Type", "Authorization"],
+    # Without this the correlation id below is sent and unreadable. A
+    # browser only lets a cross-origin caller see the safelisted response
+    # headers unless the server names the others, so a header added for
+    # clients that no client can read is no header at all.
+    expose_headers=["X-Correlation-Id"],
 )
 
 # Choose the narrator once, from configuration, rather than per render.
@@ -101,6 +165,17 @@ def video(filename: str):
 
     Nothing outside generated_videos is reachable: source, .env, tests
     and temporary files are not under a mount because there is no mount.
+
+    Deliberately NOT behind authentication, and worth being explicit
+    about why. A <video> element cannot send an Authorization header, so
+    protecting this would mean fetching whole files through JavaScript
+    into blob URLs — which breaks range requests, and therefore seeking.
+    What stands in its place is that the name is unguessable and the
+    content is not personal: a video id is a digest of the lesson it
+    renders, so the same lesson produces the same file for everyone and
+    the file holds no learner data. Knowing a learner's id, token or
+    email gets you no closer to a filename. This is a documented
+    trade-off rather than an oversight; see the README.
     """
     path = video_storage.storage.resolve(filename)
     if path is None:
@@ -116,7 +191,7 @@ def video(filename: str):
 
 
 @app.get("/video-jobs/{job_id}", response_model=LessonVideo)
-def video_job(job_id: str):
+def video_job(job_id: str, user: AuthenticatedUser = AUTHENTICATED):
     """How a lesson's video is getting on.
 
     The browser polls this while a job is queued or rendering and stops
@@ -124,11 +199,32 @@ def video_job(job_id: str):
     about a job is not asking for one, so polling can never cause a
     render.
 
+    Scoped to the caller. A job id is a digest of the lesson, so two
+    learners taught the same lesson share one — but each has their own
+    record of it, and a job this learner was never given is a 404
+    rather than somebody else's progress.
+
+    Two places to look, in order. This process knows about jobs it is
+    running; the database knows about jobs it ran before the last
+    restart, including the ones it has since marked failed because the
+    thread rendering them is gone.
+
     A failed job answers 200 with status 'failed', not an error status —
     the question 'how is it going' was answered successfully, and the
     answer is bad news. Only an unknown handle is a 404.
     """
     found = video_jobs.jobs.get(job_id)
+    if found is not None:
+        owner = video_jobs.jobs.owner_of(job_id)
+        # A job this process started for somebody else is not this
+        # learner's to read. A job with no owner at all predates any
+        # learner being attached to it, which only happens in tests.
+        if owner is not None and owner != user.learner_id:
+            found = None
+
+    if found is None and database_configured():
+        found = video_job_repo.find(user.learner_id, job_id)
+
     if found is None:
         raise HTTPException(status_code=404, detail="No such video job.")
     return found
@@ -145,7 +241,9 @@ class LessonEvaluationResponse(BaseModel):
 
 
 @app.post("/evaluation/lesson", response_model=LessonEvaluationResponse)
-def evaluate_lesson(lesson: VisualLesson):
+def evaluate_lesson(
+    lesson: VisualLesson, user: AuthenticatedUser = AUTHENTICATED
+):
     """Run the structural checks over a posted VisualLesson.
 
     A development and dissertation aid, deliberately outside the learning
@@ -153,6 +251,11 @@ def evaluate_lesson(lesson: VisualLesson):
     stored state and returns only what it could determine from the lesson
     itself. Nothing here is a quality score — the checks are named facts
     that held or did not.
+
+    Authenticated all the same. It touches no learner data, so this is
+    not about isolation — it is that running the renderer's layout pass
+    on an arbitrary posted document is work, and work this API does on
+    request should be work somebody signed in asked for.
     """
     report: EvaluationResult = evaluate_visual_lesson(lesson)
     return LessonEvaluationResponse(
@@ -167,6 +270,25 @@ def evaluate_lesson(lesson: VisualLesson):
     )
 
 
+class CurrentUserResponse(BaseModel):
+    """Who the backend believes you are.
+
+    Exists so the frontend can confirm that the token Supabase issued is
+    one this API actually accepts, which is a different question from
+    whether the browser has a session. Carries nothing that was not
+    already in the token the caller sent.
+    """
+
+    user_id: str
+    email: str | None = None
+
+
+@app.get("/me", response_model=CurrentUserResponse)
+def me(user: AuthenticatedUser = AUTHENTICATED):
+    """Confirm this token is accepted, and say who it names."""
+    return CurrentUserResponse(user_id=user.user_id, email=user.email)
+
+
 class ChatRequest(BaseModel):
     prompt: str
 
@@ -176,8 +298,13 @@ class ChatResponse(BaseModel):
 
 
 @app.post("/chat", response_model=ChatResponse)
-def chat(request: ChatRequest):
-    """Sanity-check endpoint: sends a prompt straight to Gemini and returns the reply."""
+def chat(request: ChatRequest, user: AuthenticatedUser = AUTHENTICATED):
+    """Sanity-check endpoint: sends a prompt straight to Gemini and returns the reply.
+
+    Authenticated like every other route that spends model quota. A
+    debug endpoint is still a way to make this project pay for somebody
+    else's prompts.
+    """
     try:
         reply = generate_reply(request.prompt)
     except Exception as exc:
@@ -190,7 +317,9 @@ class ConceptRequest(BaseModel):
 
 
 @app.post("/agents/concept-analysis", response_model=ConceptAnalysis)
-def concept_analysis(request: ConceptRequest):
+def concept_analysis(
+    request: ConceptRequest, user: AuthenticatedUser = AUTHENTICATED
+):
     """Break a topic/question down into a structured concept map.
 
     Single-agent debug route — exercises the Concept Analysis Agent in
@@ -203,25 +332,28 @@ def concept_analysis(request: ConceptRequest):
 
 
 class LearnRequest(BaseModel):
-    learner_id: str = Field(
-        description=(
-            "Temporary identifier, e.g. 'L001'. Required so the lesson can "
-            "draw on what this learner has studied before; an unknown id "
-            "starts a new profile. No authentication yet."
-        )
-    )
+    """What the learner wants to understand, in their own words.
+
+    There is deliberately no learner_id here any more. It used to be
+    one, generated by the browser and sent in the body, which meant the
+    caller chose whose progress a request read and wrote. Identity now
+    comes from the verified token and nowhere else, so the field is not
+    ignored — it does not exist, and a request that sends one is sending
+    something this model will not read.
+    """
+
     prompt: str
 
 
 @app.post("/learn", response_model=LearningSession)
-def learn(request: LearnRequest):
+def learn(request: LearnRequest, user: AuthenticatedUser = AUTHENTICATED):
     """Teach a concept and ask about it: analyze, plan, visualize, assess.
 
     main.py doesn't know or care how many agents that takes — it just calls
-    the orchestrator.
+    the orchestrator, with the identity the token proved.
     """
     try:
-        return build_learning_session(request.learner_id, request.prompt)
+        return build_learning_session(user.learner_id, request.prompt)
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -233,16 +365,13 @@ class RespondRequest(BaseModel):
     the request itself stay stateless for everything that is safe to send.
     The assessment is the exception: its answer key never went to the
     browser, so the submission names it by handle and the server looks it
-    up.
+    up — against the authenticated user, never against an id in the body.
 
     One request is one attempt. Every question is answered here and
     submitted together, so the learner model records a single attempt
     rather than one per question.
     """
 
-    learner_id: str = Field(
-        description="Temporary identifier, e.g. 'L001'. No authentication yet."
-    )
     concept: ConceptAnalysis
     plan: LearningPlan
     visual_explanation: VisualExplanation
@@ -250,11 +379,18 @@ class RespondRequest(BaseModel):
 
 
 @app.post("/learn/respond", response_model=AdaptationOutcome)
-def respond(request: RespondRequest):
-    """Mark the assessment, decide what changes, and update their profile."""
+def respond(request: RespondRequest, user: AuthenticatedUser = AUTHENTICATED):
+    """Mark the assessment, decide what changes, and update their profile.
+
+    Whose profile is not the request's to say. The assessment handle is
+    looked up against the authenticated user, so a handle belonging to
+    somebody else is refused with the same answer as one that never
+    existed — and the mastery this moves is always the mastery of the
+    person holding the token.
+    """
     try:
         return process_assessment_submission(
-            request.learner_id,
+            user.learner_id,
             request.concept,
             request.plan,
             request.visual_explanation,
@@ -274,7 +410,9 @@ class ExplanationRequest(BaseModel):
 
 
 @app.post("/agents/concept-explanation", response_model=ConceptExplanation)
-def concept_explanation(request: ExplanationRequest):
+def concept_explanation(
+    request: ExplanationRequest, user: AuthenticatedUser = AUTHENTICATED
+):
     """Debug route: write the structured explanation for one concept.
 
     Unpersonalized — no learner context is passed, so this is the plain
@@ -296,7 +434,9 @@ class AssessmentRequest(BaseModel):
 
 
 @app.post("/agents/assessment", response_model=Assessment)
-def assessment(request: AssessmentRequest):
+def assessment(
+    request: AssessmentRequest, user: AuthenticatedUser = AUTHENTICATED
+):
     """Stage 1 debug route: generate questions for an already-taught concept.
 
     Returns the FULL assessment, answer key included. That is the point
@@ -328,7 +468,9 @@ class EvaluateAssessmentRequest(BaseModel):
 
 
 @app.post("/agents/assessment/evaluate", response_model=AssessmentResult)
-def evaluate(request: EvaluateAssessmentRequest):
+def evaluate(
+    request: EvaluateAssessmentRequest, user: AuthenticatedUser = AUTHENTICATED
+):
     """Stage 2 debug route: mark a completed set and read what it shows."""
     try:
         submission = AssessmentSubmission(
@@ -348,7 +490,9 @@ class AdaptationRequest(BaseModel):
 
 
 @app.post("/agents/adaptation", response_model=AdaptationDecision)
-def adaptation(request: AdaptationRequest):
+def adaptation(
+    request: AdaptationRequest, user: AuthenticatedUser = AUTHENTICATED
+):
     """Debug route: decide what Mentor should change based on performance."""
     try:
         return decide_adaptation(

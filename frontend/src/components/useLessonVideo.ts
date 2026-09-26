@@ -1,73 +1,93 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { fetchVideoJob } from "../api/mentorApi";
 import type { LessonVideo } from "../api/types";
+import {
+  POLL_INTERVAL_MS,
+  applyPoll,
+  isSettled,
+  shouldPoll,
+  timedOut,
+} from "../lib/videoPolling";
+import type { StallReason } from "../lib/videoPolling";
 
 /**
  * Follows one lesson's video until it settles.
  *
  * The backend returns a queued job so the learner can start reading
- * while the video renders. This polls that job, and stops the moment
- * there is nothing left to wait for.
+ * while the video renders. This drives the timer; the rules about when
+ * to stop live in lib/videoPolling.ts, where they can be tested without
+ * a clock.
  *
- * Three rules it is built around, because a poller that gets any of
- * them wrong is worse than no poller:
- *
- *   It stops on ready or failed. Not "slows down" — stops.
- *   It gives up eventually, rather than asking forever into a void.
- *   It cancels on unmount, so switching lessons cannot leave a timer
- *   running against a job nobody is watching.
+ * Polling cannot cause a render. /video-jobs only reports, so however
+ * many times this asks, no second job is created for the same lesson.
  */
 
-const POLL_INTERVAL_MS = 1500;
+export interface LessonVideoState {
+  video: LessonVideo | null;
+  /** Still queued or rendering, and still being asked about. */
+  waiting: boolean;
+  /** Why the browser stopped waiting, or null if it has not. */
+  stalled: StallReason | null;
+  /** Start asking again. Safe: it reads the job, it never submits one. */
+  resume: () => void;
+}
 
-// Long enough for a real lesson to render on a slow machine, short
-// enough that a genuinely stuck job stops asking within a few minutes.
-const GIVE_UP_AFTER_MS = 4 * 60 * 1000;
-
-const TIMED_OUT: Pick<LessonVideo, "status" | "error"> = {
-  status: "failed",
-  error:
-    "The video is taking longer than expected. The rest of the lesson is " +
-    "ready to use.",
-};
-
-export function useLessonVideo(initial: LessonVideo | null): LessonVideo | null {
+export function useLessonVideo(initial: LessonVideo | null): LessonVideoState {
   const [video, setVideo] = useState(initial);
+  const [stalled, setStalled] = useState<StallReason | null>(null);
   const startedAt = useRef(Date.now());
+  const failures = useRef(0);
 
-  // A new job means a new wait: reset both the value and the clock.
+  // A new job means a new wait: reset the value, the clock and the
+  // failure count together, or a previous lesson's bad run would count
+  // against this one.
   useEffect(() => {
     setVideo(initial);
+    setStalled(null);
     startedAt.current = Date.now();
-  }, [initial?.job_id, initial]);
+    failures.current = 0;
+  }, [initial]);
+
+  const resume = useCallback(() => {
+    startedAt.current = Date.now();
+    failures.current = 0;
+    setStalled(null);
+  }, []);
 
   useEffect(() => {
-    if (!video || video.status === "ready" || video.status === "failed") {
-      return;
-    }
+    if (!shouldPoll(video, stalled)) return;
+    // Narrowed by shouldPoll, which is the one place the condition lives.
+    const current = video as LessonVideo;
 
     let cancelled = false;
 
     const timer = window.setTimeout(async () => {
-      if (Date.now() - startedAt.current > GIVE_UP_AFTER_MS) {
-        if (!cancelled) setVideo({ ...video, ...TIMED_OUT });
+      if (timedOut(startedAt.current, Date.now())) {
+        if (!cancelled) setStalled("timeout");
         return;
       }
 
-      const latest = await fetchVideoJob(video.job_id);
+      const poll = await fetchVideoJob(current.job_id);
       if (cancelled) return;
 
-      // A job the server no longer knows about is not worth waiting
-      // for — usually a restart, and the learner can do nothing about
-      // it except carry on with the rest of the lesson.
-      setVideo(latest ?? { ...video, ...TIMED_OUT });
+      const outcome = applyPoll(poll, current, failures.current);
+      failures.current = outcome.failures;
+      if (outcome.video !== current) setVideo(outcome.video);
+      if (outcome.stalled) setStalled(outcome.stalled);
     }, POLL_INTERVAL_MS);
 
+    // Unmounting, or switching to another lesson, must leave no timer
+    // running against a job nobody is watching.
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [video]);
+  }, [video, stalled]);
 
-  return video;
+  return {
+    video,
+    waiting: video !== null && !isSettled(video) && stalled === null,
+    stalled,
+    resume,
+  };
 }

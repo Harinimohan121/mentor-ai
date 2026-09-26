@@ -1,0 +1,108 @@
+/**
+ * Renders real components to HTML so the tests can read what a learner
+ * would see.
+ *
+ * Server rendering rather than a DOM: React's own renderToStaticMarkup
+ * ships with react-dom, which the application already depends on, so
+ * this needs no test framework, no jsdom and no new package. What it
+ * buys is the thing unit tests over the lib functions cannot check —
+ * that the three next-lesson states actually reach the page as three
+ * different things, and that nothing the backend marked internal is in
+ * the markup.
+ *
+ * What it does not do, and is not claimed to do: run effects. Static
+ * markup is the first paint, so polling, timers and playback are out of
+ * scope here and are covered by the pure tests in lib/videoPolling.ts.
+ */
+
+import { renderToStaticMarkup } from "react-dom/server";
+import type { ReactElement } from "react";
+
+import type { AdaptationOutcome, ConceptAnalysis, LessonVideo } from "../api/types";
+import { AdaptationView } from "../components/AdaptationView";
+import { AssessmentResultView } from "../components/AssessmentResultView";
+import { AssessmentView } from "../components/AssessmentView";
+import { ConceptExplanationView } from "../components/ConceptExplanationView";
+import { LearningJourney } from "../components/LearningJourney";
+import { LearningPlanView } from "../components/LearningPlanView";
+import { NextLessonView } from "../components/NextLessonView";
+import { VideoLessonView } from "../components/VideoLessonView";
+import type { LessonVideoState } from "../components/useLessonVideo";
+import type { StallReason } from "../lib/videoPolling";
+import { nextLessonView } from "../lib/nextLesson";
+import type { LearnerAssessment, OptionId } from "../api/types";
+import type { ConceptExplanation, LearningPlan } from "../api/types";
+
+function html(element: ReactElement): string {
+  return renderToStaticMarkup(element);
+}
+
+function videoState(
+  video: LessonVideo | null,
+  stalled: StallReason | null = null,
+): LessonVideoState {
+  return { video, stalled, waiting: false, resume: () => {} };
+}
+
+export function renderNextLesson(outcome: AdaptationOutcome): string {
+  return html(
+    <NextLessonView
+      view={nextLessonView(outcome)}
+      videoState={videoState(outcome.next_video)}
+      preferInteractive={false}
+      onUseInteractive={() => {}}
+      onTryConceptAgain={() => {}}
+      onLearnSomethingElse={() => {}}
+    />,
+  );
+}
+
+export function renderAdaptation(outcome: AdaptationOutcome): string {
+  return html(<AdaptationView outcome={outcome} onContinue={() => {}} />);
+}
+
+export function renderJourney(
+  concept: ConceptAnalysis,
+  outcome: AdaptationOutcome,
+): string {
+  return html(<LearningJourney concept={concept} outcome={outcome} />);
+}
+
+export function renderReview(outcome: AdaptationOutcome): string {
+  return html(
+    <AssessmentResultView review={outcome.review} result={outcome.result} />,
+  );
+}
+
+export function renderAssessment(
+  assessment: LearnerAssessment,
+  answers: Record<number, OptionId>,
+  busy: boolean,
+): string {
+  return html(
+    <AssessmentView
+      assessment={assessment}
+      answers={answers}
+      onSelect={() => {}}
+      onSubmit={() => {}}
+      busy={busy}
+    />,
+  );
+}
+
+export function renderExplanation(explanation: ConceptExplanation): string {
+  return html(<ConceptExplanationView explanation={explanation} />);
+}
+
+export function renderPlan(plan: LearningPlan): string {
+  return html(<LearningPlanView plan={plan} />);
+}
+
+export function renderVideo(
+  video: LessonVideo | null,
+  stalled: StallReason | null = null,
+): string {
+  return html(
+    <VideoLessonView state={videoState(video, stalled)} onUseInteractive={() => {}} />,
+  );
+}

@@ -28,6 +28,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from fastapi.testclient import TestClient
 
 import main
+from app.config import settings
 from app.models.learning import (
     AdaptationDecision,
     AdaptationOutcome,
@@ -721,7 +722,9 @@ def test_two_renders_of_one_lesson_stay_byte_identical_under_correlation():
 # --------------------------------------------------------------------------
 
 def test_the_endpoint_reports_a_good_lesson():
-    response = TestClient(main.app).post(
+    from authenticated import sign_in
+
+    response = sign_in().post(
         "/evaluation/lesson", json=binary_search_lesson().model_dump())
     assert response.status_code == 200
     body = response.json()
@@ -733,7 +736,9 @@ def test_the_endpoint_reports_a_good_lesson():
 def test_the_endpoint_reports_a_broken_lesson():
     broken = binary_search_lesson()
     broken.scenes[1].elements[-1].target_id = "nowhere"
-    body = TestClient(main.app).post(
+    from authenticated import sign_in
+
+    body = sign_in().post(
         "/evaluation/lesson", json=broken.model_dump()).json()
     assert body["passed"] is False
     assert any(c["name"] == "contract_valid" and c["severity"] == "fail"
@@ -760,10 +765,29 @@ def test_a_request_is_tagged_with_a_correlation_id():
     assert len(response.headers.get("X-Correlation-Id", "")) == 12
 
 
-if __name__ == "__main__":
-    from no_gemini import install
+def test_the_correlation_id_is_readable_by_the_browser():
+    """Sending the header is not the same as letting a client see it.
 
-    install()
+    A browser only exposes the safelisted response headers to a
+    cross-origin caller; anything else has to be named in
+    Access-Control-Expose-Headers or reads back as null. The id was
+    being sent and silently discarded by every client it was for, which
+    is a header that exists only in curl.
+    """
+    origin = settings.cors_origins[0]
+    response = TestClient(main.app).get("/", headers={"Origin": origin})
+
+    exposed = response.headers.get("Access-Control-Expose-Headers", "")
+    names = {name.strip().lower() for name in exposed.split(",")}
+    assert "x-correlation-id" in names, exposed
+
+
+if __name__ == "__main__":
+    from no_database import install as close_database
+    from no_gemini import install as close_gemini
+
+    close_gemini()
+    close_database()
 
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     failures = 0

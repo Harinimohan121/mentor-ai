@@ -1,14 +1,25 @@
 """Mentor's memory of its learners.
 
-In-memory only for now — restarting the server forgets everyone. State
-lives in Pydantic models rather than loose dicts precisely so the same
-shapes can back a database table later without rewriting this logic.
+What is worth remembering about a person, and how one attempt changes
+it. Every rule in this file — the mastery blend, the misconception
+lifecycle, how a level moves — is plain arithmetic over Pydantic models
+and is deliberately kept that way: none of it needs a database to run,
+and none of it should need one to be tested.
+
+Where that state is kept is a separate question, answered by a store.
+Two exist. The in-memory one is the default and behaves exactly as this
+module always did, which is what lets the whole test suite run without
+PostgreSQL. The database one persists to Supabase and is installed at
+startup when DATABASE_URL is set. Swapping them changes where a profile
+lives and nothing about what happens to it.
 
 Responsibility boundary: the Assessment Agent reports what the learner
 understood, the Adaptation Agent decides what to do next, and this
 service decides what is worth remembering. Neither agent knows learners
-exist.
+exist, and neither does the store.
 """
+
+from typing import Protocol
 
 from app.models.learner import (
     ConceptLearningContext,
@@ -26,21 +37,105 @@ from app.models.learning import (
     ConceptAnalysis,
 )
 
-_learners: dict[str, LearnerProfile] = {}
-
 _LEVELS: tuple[Level, ...] = ("beginner", "intermediate", "advanced")
 
 
+class LearnerStore(Protocol):
+    """Where learner profiles are kept.
+
+    Two methods, because that is all the rules above need: fetch the
+    aggregate, and write it back. Anything richer would let query shapes
+    start dictating how the learner model is allowed to think.
+    """
+
+    def load(self, learner_id: str) -> LearnerProfile | None:
+        ...
+
+    def save(self, profile: LearnerProfile) -> None:
+        ...
+
+
+class InMemoryLearnerStore:
+    """A dictionary. The original behaviour, kept as a first-class option.
+
+    Not a stub: it is what the project runs with when no database is
+    configured, and what every unit test runs against so that a rule
+    about mastery can be checked without a connection string.
+    """
+
+    def __init__(self) -> None:
+        self._learners: dict[str, LearnerProfile] = {}
+
+    def load(self, learner_id: str) -> LearnerProfile | None:
+        return self._learners.get(learner_id)
+
+    def save(self, profile: LearnerProfile) -> None:
+        # The profile handed back by load() is the stored object, so a
+        # mutation is already visible. Re-putting it makes that an
+        # implementation detail rather than something callers rely on.
+        self._learners[profile.learner_id] = profile
+
+    def clear(self) -> None:
+        self._learners.clear()
+
+
+class DatabaseLearnerStore:
+    """PostgreSQL, through the learner repository.
+
+    Holds no state of its own. Every call joins whatever transaction is
+    already open, which is what allows a learner update and the record
+    of the assessment that caused it to commit as one fact.
+    """
+
+    def load(self, learner_id: str) -> LearnerProfile | None:
+        from app.db import learner_repo
+
+        return learner_repo.load(learner_id)
+
+    def save(self, profile: LearnerProfile) -> None:
+        from app.db import learner_repo
+
+        learner_repo.save(profile)
+
+
+store: LearnerStore = InMemoryLearnerStore()
+
+
+def use_store(replacement: LearnerStore) -> LearnerStore:
+    """Install a different store. Returns the previous one.
+
+    The same seam as use_jobs, use_storage and use_speech: production
+    swaps it once at startup, a test swaps it back afterwards, and
+    nothing else in the codebase knows which one is installed.
+    """
+    global store
+    previous, store = store, replacement
+    return previous
+
+
 def get_or_create_learner(learner_id: str) -> LearnerProfile:
-    """Return this learner's profile, starting a blank one if new."""
-    if learner_id not in _learners:
-        _learners[learner_id] = LearnerProfile(learner_id=learner_id)
-    return _learners[learner_id]
+    """Return this learner's profile, starting a blank one if new.
+
+    Creating a profile is not evidence of learning. A brand-new learner
+    gets an empty one, and concept_progress stays empty until an answer
+    is actually graded.
+    """
+    profile = store.load(learner_id)
+    if profile is None:
+        profile = LearnerProfile(learner_id=learner_id)
+        store.save(profile)
+    return profile
 
 
 def reset() -> None:
-    """Forget every learner. Used by tests to isolate cases."""
-    _learners.clear()
+    """Forget every learner. Used by tests to isolate cases.
+
+    Only meaningful for the in-memory store. Against a database this
+    would mean deleting real learners, so it deliberately does nothing
+    rather than offering a convenient way to wipe people's progress.
+    """
+    if isinstance(store, InMemoryLearnerStore):
+        store.clear()
 
 
 def build_concept_context(
@@ -355,5 +450,11 @@ def update_learner_from_result(
     learner.current_level = _step_level(
         learner.current_level, adaptation_decision.difficulty
     )
+
+    # Everything above mutated one Pydantic object; this is where that
+    # becomes durable. Inside a transaction the caller opened, so it
+    # commits together with the record saying this sitting was answered
+    # — never on its own, and never before the rules have all run.
+    store.save(learner)
 
     return learner

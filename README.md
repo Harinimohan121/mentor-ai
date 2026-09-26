@@ -99,7 +99,7 @@ cd backend
 .venv/Scripts/python tests/test_evaluation.py
 ```
 
-561 tests, none of which call Gemini. The agents are stubbed, and
+562 tests, none of which call Gemini. The agents are stubbed, and
 `tests/no_gemini.py` replaces the one function every route to the API passes
 through, so a test that reaches for the live model fails with *Real Gemini
 calls are forbidden during tests* rather than spending quota.
@@ -107,7 +107,16 @@ calls are forbidden during tests* rather than spending quota.
 ```bash
 cd frontend
 npm run build      # type-checks and builds
+npm test           # 63 tests
 ```
+
+The frontend suite runs on Node's own test runner and adds no dependency.
+Most of it is plain functions — what each `next_lesson.status` means, when
+to stop polling a video job, how a submission is assembled. The rest renders
+real components to HTML with `react-dom/server`, which is how the three
+next-lesson states are checked to actually reach the page as three
+different things. Effects do not run under static rendering, so timers and
+playback are covered by the pure tests rather than claimed here.
 
 ## Layout
 
@@ -125,6 +134,8 @@ frontend/
   src/
     api/                     the only place the browser calls the API
     components/              one per stage of the learning experience
+    lib/                     the decisions worth testing without a DOM
+    test/                    Node's test runner; no framework, no jsdom
 ```
 
 The frontend is a client and nothing more. It does not identify concepts, mark
@@ -137,6 +148,18 @@ answers: the generated question set stays in memory on the server and the
 client is given an opaque handle to it, so marking is something only the
 backend can do. That memory is not a database — restart the server and any
 unanswered assessment is gone, along with every learner profile.
+
+What the browser does own is presentation and continuity. It keeps the
+learner id in `localStorage`, so a refresh is the same person and the
+backend's profile keeps building rather than silently starting over. It
+renders a **Learning Journey** — concept, attempt, understanding, decision,
+what came of it — generated entirely from the response, and a collapsed
+**Details** panel carrying the identifiers, the adaptation trace and the
+lesson checks, for demonstrating that the adaptation is real rather than
+decorative. Two values the backend marks INTERNAL, the targeted
+misconception and the open misconceptions, appear only there: telling a
+learner "you hold misconception X" is presumptuous when the next lesson is
+already built to address it.
 
 ## Rendering a lesson to video
 
@@ -243,9 +266,16 @@ next_lesson.status = generated     a new lesson and video were produced
                    | unavailable   it was attempted and failed
 ```
 
-The assessment result is valid and committed in all three. A sitting is also
-answered once: the assessment handle is its identity, so a retry replays the
-recorded outcome instead of marking a second attempt.
+The assessment result is valid and committed in all three, and the frontend
+renders all three differently. `not_required` is good news and says so;
+`unavailable` shows the backend's own learner-safe sentence and offers to
+start the concept again. It does not offer to resubmit, because resubmitting
+the same handle replays the recorded outcome by design and would return the
+same empty result every time — asking for the concept again builds a fresh
+lesson and records nothing, which is a retry that can actually work.
+
+A sitting is answered once: the assessment handle is its identity, so a
+retry replays the recorded outcome instead of marking a second attempt.
 
 ### Evaluation
 
@@ -285,6 +315,11 @@ API keys, prompts, model responses, narration text, learner answers and file
 paths are dropped rather than redacted. The correlation id never reaches the
 renderer: a video must depend on its lesson and nothing else.
 
+Every response also carries it on `X-Correlation-Id`, named in
+`Access-Control-Expose-Headers` so a browser can actually read it — a
+cross-origin caller only sees the safelisted headers otherwise, and the id
+would have been sent to clients that could never look at it.
+
 ### Asynchronous rendering
 
 `/learn` does not wait for an encode. It returns the finished lesson plus
@@ -298,7 +333,13 @@ GET  /videos/{id}.mp4  → the finished file
 
 A job is identified by a digest of the lesson it renders, so asking twice
 is the same job — polling, retrying or reloading cannot start a second
-render of identical work. Rendering writes to a temporary path and
+render of identical work. `GET /video-jobs` reports and never starts work,
+so polling it is free of side effects. The browser polls every 1.5 seconds,
+stops the moment a job is ready or failed, tolerates a few unreachable
+polls before giving up, and cancels on unmount. Giving up is a decision the
+browser made, not a verdict on the job, so it says so and offers to keep
+waiting — except for a job the server has no record of, where waiting
+cannot help. Rendering writes to a temporary path and
 publishes on success, so a URL never points at a file still being
 written. A video that fails costs the learner the video and nothing
 else: the explanation, plan, visual lesson and assessment are untouched.

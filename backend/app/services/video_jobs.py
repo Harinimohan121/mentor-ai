@@ -85,22 +85,35 @@ class VideoJobs:
         self._lock = threading.Lock()
         self._jobs: dict[str, LessonVideo] = {}
         self._futures: dict[str, Future] = {}
+        # Who asked for each job, so its state can be recorded against
+        # them. Not part of the render: the same lesson produces the
+        # same bytes whoever requested it.
+        self._owners: dict[str, str] = {}
         self._pool = ThreadPoolExecutor(
             max_workers=max_workers, thread_name_prefix="mentor-render"
         )
 
     # -- asking ---------------------------------------------------------
 
-    def submit(self, lesson: VisualLesson) -> LessonVideo:
+    def submit(
+        self, lesson: VisualLesson, learner_id: str | None = None
+    ) -> LessonVideo:
         """Ask for this lesson's video, and get its current state back.
 
         Returns immediately. The three outcomes, in the order they are
         checked, are also the three ways a duplicate is avoided: the file
         already exists, a job for it is already running, or there is
         genuinely new work to do.
+
+        `learner_id` records who asked. Two learners taught the same
+        lesson share a job id and a file — the id is a digest of the
+        lesson, and the render depends on nothing else — but each gets
+        their own row, so neither can poll a job they were not given.
         """
         job_id = video_storage.video_id_for(lesson)
         store = video_storage.storage
+        if learner_id:
+            self._owners[job_id] = learner_id
 
         with self._lock:
             # Already rendered in an earlier run or an earlier session.
@@ -116,23 +129,58 @@ class VideoJobs:
                 )
                 if existing is None or existing.status != "ready":
                     self._jobs[job_id] = ready
-                return self._jobs[job_id]
+                settled = self._jobs[job_id]
+            else:
+                settled = None
 
-            # Already asked for. Polling must not enqueue a second render
-            # of the same lesson, and neither must a reload. A job whose
-            # last attempt failed is allowed to try again.
-            if existing is not None and existing.status != "failed":
-                return existing
+            if settled is None and existing is not None and existing.status != "failed":
+                settled = existing
 
-            queued = LessonVideo(job_id=job_id, status="queued")
-            self._jobs[job_id] = queued
-            self._futures[job_id] = self._pool.submit(self._render, job_id, lesson)
-            return queued
+            if settled is None:
+                # Marked queued under the lock, so a second submission
+                # arriving now sees this one and does not start a
+                # duplicate render of identical work.
+                settled = LessonVideo(job_id=job_id, status="queued")
+                self._jobs[job_id] = settled
+                start = True
+            else:
+                start = False
+
+        # Outside the lock: writing metadata is a network round trip and
+        # must not hold up another job's transition. Written before the
+        # render starts, so the row cannot record 'queued' on top of the
+        # 'rendering' the worker has already reached.
+        if learner_id:
+            self._record(learner_id, settled)
+
+        if start:
+            with self._lock:
+                self._futures[job_id] = self._pool.submit(
+                    self._render, job_id, lesson
+                )
+        return settled
+
+    @staticmethod
+    def _record(learner_id: str, video: LessonVideo) -> None:
+        """Mirror a job's state for its owner. Never raises.
+
+        Best-effort on purpose. A render that finished is a fact about a
+        file on disk, and failing to write a row about it must not turn
+        a perfectly good video into an error.
+        """
+        from app.db import video_job_repo
+
+        video_job_repo.record(learner_id, video)
 
     def get(self, job_id: str) -> LessonVideo | None:
         """The current state of a job, or None if there is no such job."""
         with self._lock:
             return self._jobs.get(job_id)
+
+    def owner_of(self, job_id: str) -> str | None:
+        """Who asked for this job in this process, if anyone did."""
+        with self._lock:
+            return self._owners.get(job_id)
 
     # -- doing ----------------------------------------------------------
 
@@ -183,6 +231,10 @@ class VideoJobs:
                     f"job {job_id} cannot be ready without a video_url"
                 )
             self._jobs[job_id] = value
+            owner = self._owners.get(job_id)
+
+        if owner:
+            self._record(owner, value)
 
     # -- testing ---------------------------------------------------------
 
@@ -203,6 +255,7 @@ class VideoJobs:
         with self._lock:
             self._jobs.clear()
             self._futures.clear()
+            self._owners.clear()
 
 
 class InlineVideoJobs(VideoJobs):
@@ -215,9 +268,13 @@ class InlineVideoJobs(VideoJobs):
     def __init__(self) -> None:
         super().__init__(max_workers=1)
 
-    def submit(self, lesson: VisualLesson) -> LessonVideo:
+    def submit(
+        self, lesson: VisualLesson, learner_id: str | None = None
+    ) -> LessonVideo:
         job_id = video_storage.video_id_for(lesson)
         store = video_storage.storage
+        if learner_id:
+            self._owners[job_id] = learner_id
 
         with self._lock:
             existing = self._jobs.get(job_id)

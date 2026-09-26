@@ -262,7 +262,7 @@ def install_stubs(concept_name="Binary Search"):
         captured["adapt_result"] = r
         return captured.get("stub_decision", decision())
 
-    def _video(lesson):
+    def _video(lesson, learner_id=None):
         captured["video_calls"] = captured.get("video_calls", 0) + 1
         captured["video_lesson"] = lesson
         return LessonVideo(
@@ -697,7 +697,7 @@ def test_another_learners_handle_is_refused():
         "L001", "binary_search", assessment_of(3)
     )
     rejects(lambda: assessment_store.get_assessment("L002", "binary_search", handle),
-            UnknownAssessment, "another learner or concept")
+            UnknownAssessment, "no longer available")
 
 
 def test_another_concepts_handle_is_refused():
@@ -706,7 +706,45 @@ def test_another_concepts_handle_is_refused():
         "L001", "binary_search", assessment_of(3)
     )
     rejects(lambda: assessment_store.get_assessment("L001", "heap", handle),
-            UnknownAssessment, "another learner or concept")
+            UnknownAssessment, "no longer available")
+
+
+def test_somebody_elses_handle_is_indistinguishable_from_a_made_up_one():
+    """Ownership is now a security boundary, so it must not be an oracle.
+
+    This assertion is stronger than the one it replaces. Until
+    authentication existed, a mismatched handle was a wiring mistake and
+    saying so plainly helped whoever had mis-wired it. Identity now comes
+    from a verified token, so the same message would tell somebody
+    holding a stolen handle whether it is real — the difference between
+    "that assessment is not yours" and "there is no such assessment" is
+    exactly what a probe is looking for.
+    """
+    assessment_store.reset()
+    handle = assessment_store.store_assessment(
+        "L001", "binary_search", assessment_of(3)
+    )
+
+    def refusal(call):
+        try:
+            call()
+        except UnknownAssessment as exc:
+            return str(exc)
+        raise AssertionError("expected a refusal")
+
+    invented = refusal(
+        lambda: assessment_store.get_assessment("L002", "binary_search", "made-up")
+    )
+    borrowed = refusal(
+        lambda: assessment_store.get_assessment("L002", "binary_search", handle)
+    )
+    wrong_concept = refusal(
+        lambda: assessment_store.get_assessment("L001", "heap", handle)
+    )
+
+    assert invented == borrowed == wrong_concept, (
+        invented, borrowed, wrong_concept
+    )
 
 
 # --------------------------------------------------------------------------
@@ -1153,18 +1191,32 @@ def test_the_narration_comes_from_the_agent_not_the_frontend():
 
 
 def test_the_animation_component_is_reused_for_every_explanation():
-    """§15 — one component for the first, the re-teach and the harder one."""
-    app = (REPO / "frontend" / "src" / "App.tsx").read_text(encoding="utf-8")
-    assert app.count("<VisualExplanationView") >= 2
-    assert "VisualExplanationView2" not in app
-    assert "HarderVisualExplanationView" not in app
+    """§15 — one component for the first, the re-teach and the harder one.
+
+    Counted across the whole frontend rather than inside App.tsx, which
+    is where both call sites used to live. The adapted lesson now has a
+    component of its own because it has three states to tell apart, and
+    the property being protected was never "two tags in one file" — it
+    is that there is exactly one animation component and no forked
+    variant for the harder or the re-taught explanation.
+    """
+    frontend = REPO / "frontend" / "src"
+    uses = 0
+    for path in frontend.rglob("*.tsx"):
+        text = path.read_text(encoding="utf-8")
+        uses += text.count("<VisualExplanationView")
+        assert "VisualExplanationView2" not in text, path.name
+        assert "HarderVisualExplanationView" not in text, path.name
+    assert uses >= 2, f"the animation component is used {uses} time(s)"
 
 
 if __name__ == "__main__":
     # Close the route to the live API before a single test runs.
-    from no_gemini import install
+    from no_database import install as close_database
+    from no_gemini import install as close_gemini
 
-    install()
+    close_gemini()
+    close_database()
 
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     failures = 0

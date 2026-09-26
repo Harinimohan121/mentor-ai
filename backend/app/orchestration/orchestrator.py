@@ -36,8 +36,11 @@ from app.agents.learning_planner import create_learning_plan
 from app.agents.visual_explanation import create_visual_lesson
 from app.models.learning import (
     NEXT_LESSON_UNAVAILABLE,
+    AdaptationDecision,
     AdaptationOutcome,
     AdaptationTrace,
+    AssessmentResult,
+    AssessmentReview,
     AssessmentSubmission,
     ConceptAnalysis,
     LearningPlan,
@@ -48,19 +51,23 @@ from app.models.learning import (
     grade_submission,
 )
 from app.services.assessment_store import (
+    SubmissionAlreadyRecorded,
+    claim_submission,
+    complete_submission,
     get_assessment,
-    record_outcome,
-    recorded_outcome,
+    recorded_submission,
     store_assessment,
 )
 from app.services.learner_model import (
     build_concept_context,
     build_learner_context,
+    get_or_create_learner,
     update_learner_from_result,
 )
 from app.services.lesson_video import request_lesson_video
 from app.services.observability import Timings, event
 from app.services import observability
+from app.db.session import session_scope
 
 logger = logging.getLogger(__name__)
 
@@ -89,7 +96,13 @@ def build_learning_session(learner_id: str, prompt: str) -> LearningSession:
     event(observability.LEARNING_REQUEST_STARTED, learner_id=learner_id,
           prompt_characters=len(prompt))
 
-    learner_context = build_learner_context(learner_id)
+    # Reading a learner's context creates their profile if they are new,
+    # so this is a write as well as a read — hence a transaction rather
+    # than a bare call. Short on purpose: it closes before the first
+    # Gemini call, because a model taking twenty seconds must not hold a
+    # database connection while it does.
+    with session_scope():
+        learner_context = build_learner_context(learner_id)
 
     with timings.measure("concept_analysis"):
         concept = analyze_concept(prompt)
@@ -101,7 +114,8 @@ def build_learning_session(learner_id: str, prompt: str) -> LearningSession:
     # the learner's raw prompt.
     # None here means this concept is new to them, which is exactly what
     # keeps a new concept free of any other concept's evidence.
-    concept_context = build_concept_context(learner_id, concept.concept_id)
+    with session_scope():
+        concept_context = build_concept_context(learner_id, concept.concept_id)
 
     explanation = create_concept_explanation(
         concept,
@@ -126,7 +140,7 @@ def build_learning_session(learner_id: str, prompt: str) -> LearningSession:
     # than by asking anything to generate one. This never raises: a
     # lesson whose video fails is still a lesson, and the learner gets
     # the explanation, the frames and the assessment regardless.
-    video = request_lesson_video(visual_lesson)
+    video = request_lesson_video(visual_lesson, learner_id=learner_id)
     event(observability.VIDEO_JOB_CREATED, job_id=video.job_id,
           status=video.status)
 
@@ -144,7 +158,10 @@ def build_learning_session(learner_id: str, prompt: str) -> LearningSession:
 
     # The generated assessment carries its own answer key, so it stays
     # here; the learner gets the questions and a handle to the rest.
-    assessment_id = store_assessment(learner_id, concept.concept_id, assessment)
+    with session_scope():
+        assessment_id = store_assessment(
+            learner_id, concept.concept_id, assessment
+        )
     event(observability.LEARNING_REQUEST_COMPLETED,
           concept_id=concept.concept_id, **timings.as_fields())
 
@@ -186,31 +203,53 @@ def process_assessment_submission(
     demonstrated, the adaptation decision is what to do about it, and the
     learner model turns the same result into mastery and misconception
     state on its own terms — the decision never writes that state.
+
+    Five phases, and the boundaries between them are the point:
+
+      1  has this sitting already been answered? If so, replay it.
+      2  mark and judge. Two Gemini calls, and no transaction open,
+         because a model taking twenty seconds must not hold a database
+         connection while it does.
+      3  commit. The learner update and the record saying this sitting
+         was answered are written in ONE transaction, so no restart can
+         leave mastery that moved without a claim that it did — and a
+         concurrent duplicate loses the insert and replays instead.
+      4  build the follow-up teaching. Gemini again, and a render, and
+         again outside any transaction.
+      5  attach the full response to the committed record.
+
+    A failure between 3 and 5 is not a lost submission. The attempt is
+    committed, and the record carries the marked evidence, so replaying
+    it returns a valid result with next_lesson.status = 'unavailable' —
+    which is exactly what that status was built to mean.
     """
-    # An assessment is answered once. If this handle already has an
-    # outcome against it, the attempt has already been marked and already
-    # moved this learner's mastery, so the only correct answer is the one
-    # given the first time. Checked before anything else, because
+    # An assessment is answered once. If this handle already has a
+    # submission against it, the attempt has already been marked and has
+    # already moved this learner's mastery, so the only correct answer is
+    # the one given the first time. Checked before anything else, because
     # everything else has side effects.
-    already = recorded_outcome(
-        learner_id, concept.concept_id, submission.assessment_id
-    )
+    with session_scope():
+        already = recorded_submission(
+            learner_id, concept.concept_id, submission.assessment_id
+        )
     if already is not None:
         event(observability.ASSESSMENT_REPLAYED,
               concept_id=concept.concept_id)
-        return already
+        return _replay(learner_id, already)
 
-    # Read before writing: this is the learner's state as it stood BEFORE
-    # the attempt, which is what makes it background the new evidence can
-    # outrank rather than a restatement of it.
-    prior_context = build_concept_context(learner_id, concept.concept_id)
+    with session_scope():
+        # Read before writing: this is the learner's state as it stood
+        # BEFORE the attempt, which is what makes it background the new
+        # evidence can outrank rather than a restatement of it.
+        prior_context = build_concept_context(learner_id, concept.concept_id)
 
-    # The answer key never left the server, so marking starts by fetching
-    # the assessment this submission claims to answer. A handle issued
-    # for a different learner or concept is refused rather than marked.
-    assessment = get_assessment(
-        learner_id, concept.concept_id, submission.assessment_id
-    )
+        # The answer key never left the server, so marking starts by
+        # fetching the assessment this submission claims to answer. A
+        # handle issued to another learner is refused rather than marked,
+        # and gets the same refusal as one that never existed.
+        assessment = get_assessment(
+            learner_id, concept.concept_id, submission.assessment_id
+        )
 
     review = grade_submission(assessment, submission)
     event(observability.ASSESSMENT_SUBMITTED, concept_id=concept.concept_id,
@@ -227,14 +266,50 @@ def process_assessment_submission(
     # misconceptions as they stood BEFORE the attempt that triggered the
     # decision, and be told to raise the difficulty of someone whose
     # record still says they are struggling.
-    learner = update_learner_from_result(
-        learner_id=learner_id,
-        concept=concept,
-        assessment_result=result,
-        adaptation_decision=decision,
-        explanation_style=plan.explanation_style,
-        checked_misconceptions=review.checked_misconceptions(assessment),
-    )
+    #
+    # One transaction for both writes. The learner update and the claim
+    # that this sitting was answered are the same fact, and committing
+    # either without the other is what "attempts counted twice" and
+    # "mastery moved with nothing to show for it" both look like.
+    evidence = {
+        "review": review.model_dump(mode="json"),
+        "result": result.model_dump(mode="json"),
+        "decision": decision.model_dump(mode="json"),
+    }
+    try:
+        with session_scope():
+            learner = update_learner_from_result(
+                learner_id=learner_id,
+                concept=concept,
+                assessment_result=result,
+                adaptation_decision=decision,
+                explanation_style=plan.explanation_style,
+                checked_misconceptions=review.checked_misconceptions(assessment),
+            )
+            claim_submission(
+                learner_id=learner_id,
+                concept_id=concept.concept_id,
+                assessment_id=submission.assessment_id,
+                answers=submission.model_dump(mode="json"),
+                score=result.score,
+                understanding=result.understanding,
+                adaptation_action=decision.action,
+                evidence=evidence,
+            )
+    except SubmissionAlreadyRecorded:
+        # Another request claimed this sitting while this one was being
+        # marked. The insert lost, which rolled the learner update back
+        # with it — so nothing here was counted, and the right answer is
+        # whatever the winner recorded.
+        event(observability.ASSESSMENT_REPLAYED,
+              concept_id=concept.concept_id)
+        with session_scope():
+            winner = recorded_submission(
+                learner_id, concept.concept_id, submission.assessment_id
+            )
+        if winner is None:  # pragma: no cover - the claim said otherwise
+            raise
+        return _replay(learner_id, winner)
 
     event(observability.LEARNER_UPDATED, concept_id=concept.concept_id,
           understanding=result.understanding)
@@ -262,7 +337,9 @@ def process_assessment_submission(
                 learner_id, concept, plan, decision
             )
             next_visual_explanation = next_visual_lesson.for_frames()
-            next_video = request_lesson_video(next_visual_lesson)
+            next_video = request_lesson_video(
+                next_visual_lesson, learner_id=learner_id
+            )
             next_lesson = NextLessonState(status="generated")
             event(observability.NEXT_LESSON_GENERATED,
                   action=decision.action, job_id=next_video.job_id)
@@ -299,10 +376,56 @@ def process_assessment_submission(
         ),
     )
 
-    # Remember what this sitting produced, so a client that retries gets
-    # this answer rather than a second attempt.
-    record_outcome(submission.assessment_id, outcome)
+    # Attach the full response to the record committed in phase 3, so a
+    # client that retries gets this answer rather than a second attempt.
+    # A separate transaction because everything between then and now was
+    # a model call or a render, neither of which may hold one open.
+    with session_scope():
+        complete_submission(
+            learner_id,
+            concept.concept_id,
+            submission.assessment_id,
+            outcome.model_dump(mode="json"),
+        )
     return outcome
+
+
+def _replay(learner_id: str, recorded) -> AdaptationOutcome:
+    """The answer this sitting already produced.
+
+    Two cases, and the difference between them is the whole reason the
+    record has two payloads.
+
+    A record with an outcome is replayed verbatim: the learner gets
+    exactly what they got the first time, follow-up lesson included.
+
+    A record without one is a sitting whose follow-up teaching never
+    arrived — the request died, or the process did, between committing
+    the attempt and finishing the lesson. The attempt is still committed
+    and still valid, so what comes back is the real marked result with
+    next_lesson.status = 'unavailable'. Re-marking would be the one
+    unacceptable answer: it would count the attempt twice.
+
+    The learner profile is read fresh rather than taken from the stored
+    payload, because it is the one part of the answer that may have
+    moved on — the learner may have studied something else since.
+    """
+    if recorded.outcome is not None:
+        return AdaptationOutcome.model_validate(recorded.outcome)
+
+    evidence = recorded.evidence
+    with session_scope():
+        learner = get_or_create_learner(learner_id)
+
+    return AdaptationOutcome(
+        review=AssessmentReview.model_validate(evidence["review"]),
+        result=AssessmentResult.model_validate(evidence["result"]),
+        decision=AdaptationDecision.model_validate(evidence["decision"]),
+        learner=learner,
+        next_lesson=NextLessonState(
+            status="unavailable", reason=NEXT_LESSON_UNAVAILABLE
+        ),
+    )
 
 
 def _build_next_teaching(
@@ -329,9 +452,12 @@ def _build_next_teaching(
     struggling for this person generally.
     """
     # Read AFTER the update, so the plan is made against the attempt that
-    # caused it rather than the state before it.
-    learner_context = build_learner_context(learner_id)
-    concept_context = build_concept_context(learner_id, concept.concept_id)
+    # caused it rather than the state before it. The transaction that
+    # committed it has closed, so this reads what is actually on record
+    # rather than what one uncommitted session happens to hold.
+    with session_scope():
+        learner_context = build_learner_context(learner_id)
+        concept_context = build_concept_context(learner_id, concept.concept_id)
 
     if decision.action == "increase_difficulty":
         next_plan = create_learning_plan(

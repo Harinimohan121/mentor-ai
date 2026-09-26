@@ -294,7 +294,7 @@ def install_stubs(concept_name="Heap"):
         captured["adapt_concept_context"] = concept_context
         return captured.get("stub_decision", fake_decision())
 
-    def _video(lesson):
+    def _video(lesson, learner_id=None):
         captured["video_calls"] = captured.get("video_calls", 0) + 1
         captured["video_lesson"] = lesson
         return LessonVideo(
@@ -3399,9 +3399,11 @@ def test_raise_difficulty_direction_is_absent_without_the_decision():
 
 if __name__ == "__main__":
     # Close the route to the live API before a single test runs.
-    from no_gemini import install
+    from no_database import install as close_database
+    from no_gemini import install as close_gemini
 
-    install()
+    close_gemini()
+    close_database()
 
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     failures = 0

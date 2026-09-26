@@ -1,0 +1,854 @@
+"""Does any of it survive a restart, and can anyone read anyone else's?
+
+The only tests in this project that need a database. They opt in
+deliberately: without DATABASE_URL they skip rather than fail, so the
+suite still runs on a fresh checkout, and the guard that keeps the other
+files off a developer's real Supabase project is lifted here and nowhere
+else.
+
+Every test cleans up after itself, and every learner it creates is a
+fresh UUID that nothing else uses. Nothing here truncates a table,
+resets a schema or deletes anything it did not create.
+
+What these ask that the unit tests cannot:
+
+  a profile written by one process is read by another
+  the mastery formula survives a round trip through PostgreSQL
+  one learner's concepts do not touch another's
+  a submission counted once stays counted once, across a restart
+  two simultaneous submissions produce one attempt, not two
+"""
+
+import os
+import sys
+import threading
+import uuid
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import no_database  # noqa: E402
+
+from app.config import settings  # noqa: E402
+from app.models.learner import LearnerProfile  # noqa: E402
+from app.models.learning import (  # noqa: E402
+    AdaptationDecision,
+    AnswerOption,
+    Assessment,
+    AssessmentQuestion,
+    AssessmentResult,
+)
+from app.models.video import LessonVideo  # noqa: E402
+from app.services import assessment_store, learner_model  # noqa: E402
+
+SKIPPED = "no DATABASE_URL configured"
+
+
+def database_available() -> bool:
+    return bool(no_database.configured_url())
+
+
+# --------------------------------------------------------------------------
+# wiring
+# --------------------------------------------------------------------------
+
+def use_the_real_database():
+    """Point this process at PostgreSQL, with the persistent stores in.
+
+    The guard is lifted for the duration of the test file. Everything
+    else in the suite leaves it installed, which is what keeps the unit
+    tests honest.
+    """
+    from app.db import session as db_session
+
+    settings.database_url = no_database.configured_url()
+    db_session.dispose()
+    db_session.configure()
+    learner_model.use_store(learner_model.DatabaseLearnerStore())
+    assessment_store.use_store(assessment_store.DatabaseAssessmentStore())
+
+
+def forget_the_database():
+    """Put the in-memory stores back, so nothing after this file writes."""
+    from app.db import session as db_session
+
+    learner_model.use_store(learner_model.InMemoryLearnerStore())
+    assessment_store.use_store(assessment_store.InMemoryAssessmentStore())
+    db_session.dispose()
+    no_database.install()
+
+
+def scope():
+    from app.db.session import session_scope
+
+    return session_scope()
+
+
+def remove(user_id: str) -> None:
+    """Delete exactly the rows one test created.
+
+    Scoped to a UUID this file generated and nothing else has seen.
+    Learner rows cascade to progress, misconceptions, strategies and
+    history; the three tables that are not children of a learner are
+    named explicitly.
+    """
+    import sqlalchemy as sa
+
+    from app.db.models import (
+        AssessmentRow,
+        AssessmentSubmissionRow,
+        Learner,
+        VideoJobRow,
+    )
+    from app.db.session import current_session
+
+    with scope():
+        session = current_session()
+        as_uuid = uuid.UUID(user_id)
+        session.execute(
+            sa.delete(AssessmentSubmissionRow).where(
+                AssessmentSubmissionRow.user_id == as_uuid
+            )
+        )
+        session.execute(
+            sa.delete(AssessmentRow).where(AssessmentRow.user_id == as_uuid)
+        )
+        session.execute(
+            sa.delete(VideoJobRow).where(VideoJobRow.user_id == as_uuid)
+        )
+        learner = session.get(Learner, as_uuid)
+        if learner is not None:
+            session.delete(learner)
+
+
+def new_learner() -> str:
+    return str(uuid.uuid4())
+
+
+# --------------------------------------------------------------------------
+# fixtures
+# --------------------------------------------------------------------------
+
+def concept(name: str = "Binary Search"):
+    from app.models.learning import ConceptAnalysis
+
+    return ConceptAnalysis(
+        concept=name,
+        difficulty="beginner",
+        prerequisites=[],
+        subtopics=["comparison"],
+        learning_objective=f"Explain {name}.",
+    )
+
+
+def result(score: float, understanding: str, misconceptions=None):
+    return AssessmentResult(
+        score=score,
+        understanding=understanding,
+        misconceptions=misconceptions or [],
+        feedback="Some feedback about this attempt.",
+    )
+
+
+def decision(action: str = "re_explain", difficulty: str = "beginner",
+             target: str | None = None, style: str | None = None):
+    return AdaptationDecision(
+        action=action, reason="Because of how the attempt went.",
+        target_misconception=target, new_explanation_style=style,
+        difficulty=difficulty,
+    )
+
+
+def assessment_of(count: int = 2) -> Assessment:
+    return Assessment(questions=[
+        AssessmentQuestion(
+            question=f"Question {n}?",
+            options=[AnswerOption(id="A", text="Right"),
+                     AnswerOption(id="B", text="Wrong")],
+            correct_option_id="A",
+            answer_explanation="Because A is correct.",
+            type="conceptual",
+            difficulty="beginner",
+        )
+        for n in range(1, count + 1)
+    ])
+
+
+def record(learner_id, concept_name, score, understanding,
+           misconceptions=None, checked=None, style=None, action="re_explain",
+           difficulty="beginner"):
+    """One evaluated attempt, committed."""
+    with scope():
+        return learner_model.update_learner_from_result(
+            learner_id=learner_id,
+            concept=concept(concept_name),
+            assessment_result=result(score, understanding, misconceptions),
+            adaptation_decision=decision(action, difficulty),
+            explanation_style=style,
+            checked_misconceptions=checked or [],
+        )
+
+
+def reload(learner_id: str) -> LearnerProfile:
+    """Read the learner back, from a session that knows nothing of the last."""
+    with scope():
+        return learner_model.get_or_create_learner(learner_id)
+
+
+# --------------------------------------------------------------------------
+# a learner exists, and keeps existing
+# --------------------------------------------------------------------------
+
+def test_a_new_authenticated_user_gets_a_learner_record():
+    learner_id = new_learner()
+    try:
+        with scope():
+            profile = learner_model.get_or_create_learner(learner_id)
+        assert profile.learner_id == learner_id
+        assert profile.current_level == "beginner"
+        # Asking to be taught is not evidence of learning.
+        assert profile.concept_progress == {}
+        assert profile.learning_history == []
+
+        again = reload(learner_id)
+        assert again.learner_id == learner_id
+    finally:
+        remove(learner_id)
+
+
+def test_the_same_user_gets_the_same_record():
+    learner_id = new_learner()
+    try:
+        record(learner_id, "Binary Search", 0.8, "mastered")
+        first = reload(learner_id)
+        second = reload(learner_id)
+
+        assert first.concept_progress["binary_search"].attempts == 1
+        assert second.concept_progress["binary_search"].attempts == 1
+    finally:
+        remove(learner_id)
+
+
+def test_progress_survives_a_process_that_forgets_everything():
+    """The point of the whole phase.
+
+    Everything in memory is thrown away between the write and the read
+    — the stores are replaced, the engine is disposed, the connection
+    pool is emptied. What comes back comes back from PostgreSQL.
+    """
+    learner_id = new_learner()
+    try:
+        record(learner_id, "Binary Search", 0.4, "struggling",
+               misconceptions=["Thinks the list may be unsorted"],
+               style="visual", action="re_explain")
+
+        # As close to a restart as one process can get.
+        forget_the_database()
+        use_the_real_database()
+
+        after = reload(learner_id)
+        progress = after.concept_progress["binary_search"]
+        assert progress.mastery_score == 0.4
+        assert progress.attempts == 1
+        assert [m.misconception for m in progress.misconceptions] == [
+            "Thinks the list may be unsorted"
+        ]
+        assert progress.explanation_strategies_used == ["visual"]
+        assert len(after.learning_history) == 1
+        assert after.learning_history[0].concept == "Binary Search"
+    finally:
+        remove(learner_id)
+
+
+def test_the_learner_level_persists():
+    learner_id = new_learner()
+    try:
+        record(learner_id, "Binary Search", 0.9, "mastered",
+               action="increase_difficulty", difficulty="intermediate")
+        assert reload(learner_id).current_level == "intermediate"
+
+        forget_the_database()
+        use_the_real_database()
+        assert reload(learner_id).current_level == "intermediate"
+    finally:
+        remove(learner_id)
+
+
+# --------------------------------------------------------------------------
+# one concept, one row
+# --------------------------------------------------------------------------
+
+def test_the_same_concept_updates_the_same_row():
+    learner_id = new_learner()
+    try:
+        record(learner_id, "Binary Search", 0.4, "struggling")
+        record(learner_id, "Binary Search", 0.8, "partial")
+
+        after = reload(learner_id)
+        assert list(after.concept_progress) == ["binary_search"]
+        assert after.concept_progress["binary_search"].attempts == 2
+    finally:
+        remove(learner_id)
+
+
+def test_a_different_concept_gets_its_own_row():
+    """Struggling at one thing must not hand another thing a handicap."""
+    learner_id = new_learner()
+    try:
+        record(learner_id, "Binary Search", 0.2, "struggling")
+        record(learner_id, "Heaps", 0.9, "mastered")
+
+        after = reload(learner_id)
+        assert set(after.concept_progress) == {"binary_search", "heaps"}
+        assert after.concept_progress["binary_search"].mastery_score == 0.2
+        assert after.concept_progress["heaps"].mastery_score == 0.9
+        assert after.concept_progress["heaps"].attempts == 1
+    finally:
+        remove(learner_id)
+
+
+def test_a_concept_name_spelled_differently_is_still_one_row():
+    learner_id = new_learner()
+    try:
+        record(learner_id, "Binary Search", 0.4, "struggling")
+        record(learner_id, "  binary   search  ", 0.8, "partial")
+
+        after = reload(learner_id)
+        assert list(after.concept_progress) == ["binary_search"]
+        assert after.concept_progress["binary_search"].attempts == 2
+    finally:
+        remove(learner_id)
+
+
+# --------------------------------------------------------------------------
+# the mastery formula, through a round trip
+# --------------------------------------------------------------------------
+
+def test_the_first_attempt_sets_mastery_to_the_score():
+    learner_id = new_learner()
+    try:
+        record(learner_id, "Binary Search", 0.6, "partial")
+        assert reload(learner_id).concept_progress[
+            "binary_search"].mastery_score == 0.6
+    finally:
+        remove(learner_id)
+
+
+def test_a_later_attempt_blends_sixty_forty():
+    """0.6 * new + 0.4 * previous, clamped and rounded to four places.
+
+    Checked against a value read back out of PostgreSQL, so a float
+    column that quietly lost precision would fail here rather than in
+    somebody's dissertation.
+    """
+    learner_id = new_learner()
+    try:
+        record(learner_id, "Binary Search", 0.4, "struggling")
+        record(learner_id, "Binary Search", 0.9, "mastered")
+
+        progress = reload(learner_id).concept_progress["binary_search"]
+        assert progress.mastery_score == round(0.6 * 0.9 + 0.4 * 0.4, 4)
+        assert progress.mastery_score == 0.7
+        assert progress.attempts == 2
+    finally:
+        remove(learner_id)
+
+
+def test_mastery_after_each_attempt_is_stored_not_recomputed():
+    learner_id = new_learner()
+    try:
+        record(learner_id, "Binary Search", 0.4, "struggling")
+        record(learner_id, "Binary Search", 0.9, "mastered")
+        record(learner_id, "Binary Search", 0.2, "struggling")
+
+        history = reload(learner_id).learning_history
+        assert [h.score for h in history] == [0.4, 0.9, 0.2]
+        assert [h.mastery_after_attempt for h in history] == [0.4, 0.7, 0.4]
+    finally:
+        remove(learner_id)
+
+
+# --------------------------------------------------------------------------
+# the misconception lifecycle
+# --------------------------------------------------------------------------
+
+def test_a_misconception_moves_through_its_whole_lifecycle():
+    """new -> active, checked and absent -> resolved, seen again -> active."""
+    learner_id = new_learner()
+    held = "Thinks the list may be unsorted"
+    try:
+        record(learner_id, "Binary Search", 0.2, "struggling",
+               misconceptions=[held])
+        records = reload(learner_id).concept_progress[
+            "binary_search"].misconceptions
+        assert [(r.misconception, r.status) for r in records] == [(held, "active")]
+        assert records[0].first_observed_attempt == 1
+
+        # Demonstrated again: still active, still one record.
+        record(learner_id, "Binary Search", 0.4, "struggling",
+               misconceptions=[held])
+        records = reload(learner_id).concept_progress[
+            "binary_search"].misconceptions
+        assert len(records) == 1
+        assert records[0].status == "active"
+
+        # Asked about, and no sign of it: resolved.
+        record(learner_id, "Binary Search", 0.9, "mastered", checked=[held])
+        records = reload(learner_id).concept_progress[
+            "binary_search"].misconceptions
+        assert records[0].status == "resolved"
+        assert records[0].last_checked_attempt == 3
+
+        # Back again: active, and still the same record.
+        record(learner_id, "Binary Search", 0.3, "struggling",
+               misconceptions=[held])
+        records = reload(learner_id).concept_progress[
+            "binary_search"].misconceptions
+        assert len(records) == 1
+        assert records[0].status == "active"
+        assert records[0].first_observed_attempt == 1
+    finally:
+        remove(learner_id)
+
+
+def test_silence_never_resolves_a_misconception():
+    """Not being asked about something reveals nothing about it."""
+    learner_id = new_learner()
+    held = "Thinks the list may be unsorted"
+    try:
+        record(learner_id, "Binary Search", 0.2, "struggling",
+               misconceptions=[held])
+        record(learner_id, "Binary Search", 1.0, "mastered")  # nothing checked
+
+        records = reload(learner_id).concept_progress[
+            "binary_search"].misconceptions
+        assert records[0].status == "active"
+        assert records[0].last_checked_attempt is None
+    finally:
+        remove(learner_id)
+
+
+def test_a_misconception_worded_differently_is_the_same_record():
+    learner_id = new_learner()
+    try:
+        record(learner_id, "Binary Search", 0.2, "struggling",
+               misconceptions=["Thinks the list may be unsorted"])
+        record(learner_id, "Binary Search", 0.3, "struggling",
+               misconceptions=["thinks the   LIST may be unsorted"])
+
+        records = reload(learner_id).concept_progress[
+            "binary_search"].misconceptions
+        assert len(records) == 1, [r.misconception for r in records]
+        # The first wording is what is kept for display.
+        assert records[0].misconception == "Thinks the list may be unsorted"
+    finally:
+        remove(learner_id)
+
+
+# --------------------------------------------------------------------------
+# strategies and history
+# --------------------------------------------------------------------------
+
+def test_explanation_strategies_accumulate_without_duplicating():
+    learner_id = new_learner()
+    try:
+        record(learner_id, "Binary Search", 0.4, "struggling", style="visual")
+        record(learner_id, "Binary Search", 0.5, "partial", style="visual")
+        record(learner_id, "Binary Search", 0.8, "mastered", style="analogy")
+
+        used = reload(learner_id).concept_progress[
+            "binary_search"].explanation_strategies_used
+        assert used == ["visual", "analogy"], used
+    finally:
+        remove(learner_id)
+
+
+def test_history_is_append_only_and_in_order():
+    learner_id = new_learner()
+    try:
+        record(learner_id, "Binary Search", 0.4, "struggling")
+        record(learner_id, "Heaps", 0.9, "mastered")
+        record(learner_id, "Binary Search", 0.6, "partial")
+
+        history = reload(learner_id).learning_history
+        assert [h.concept for h in history] == [
+            "Binary Search", "Heaps", "Binary Search"
+        ]
+        assert [h.understanding for h in history] == [
+            "struggling", "mastered", "partial"
+        ]
+    finally:
+        remove(learner_id)
+
+
+def test_concept_context_reads_only_its_own_concept():
+    learner_id = new_learner()
+    try:
+        record(learner_id, "Binary Search", 0.2, "struggling",
+               misconceptions=["Thinks the list may be unsorted"])
+        record(learner_id, "Heaps", 0.9, "mastered")
+
+        with scope():
+            heaps = learner_model.build_concept_context(learner_id, "heaps")
+        assert heaps.previous_mastery_score == 0.9
+        assert heaps.active_misconceptions == []
+        assert heaps.previous_attempts == 1
+    finally:
+        remove(learner_id)
+
+
+# --------------------------------------------------------------------------
+# two learners
+# --------------------------------------------------------------------------
+
+def test_two_learners_do_not_see_each_other():
+    alice, bob = new_learner(), new_learner()
+    try:
+        record(alice, "Binary Search", 0.9, "mastered")
+        record(bob, "Binary Search", 0.1, "struggling")
+
+        a = reload(alice).concept_progress["binary_search"]
+        b = reload(bob).concept_progress["binary_search"]
+
+        assert a.mastery_score == 0.9
+        assert b.mastery_score == 0.1
+        assert len(reload(alice).learning_history) == 1
+        assert len(reload(bob).learning_history) == 1
+    finally:
+        remove(alice)
+        remove(bob)
+
+
+def test_one_learners_misconceptions_are_not_anothers():
+    alice, bob = new_learner(), new_learner()
+    try:
+        record(alice, "Binary Search", 0.2, "struggling",
+               misconceptions=["Alice's misunderstanding"])
+        record(bob, "Binary Search", 0.2, "struggling",
+               misconceptions=["Bob's misunderstanding"])
+
+        a = reload(alice).concept_progress["binary_search"].misconceptions
+        b = reload(bob).concept_progress["binary_search"].misconceptions
+        assert [r.misconception for r in a] == ["Alice's misunderstanding"]
+        assert [r.misconception for r in b] == ["Bob's misunderstanding"]
+    finally:
+        remove(alice)
+        remove(bob)
+
+
+def test_an_assessment_cannot_be_fetched_by_another_learner():
+    """Naming somebody else's handle gets the answer 'no such thing'."""
+    from app.services.assessment_store import UnknownAssessment
+
+    alice, bob = new_learner(), new_learner()
+    try:
+        with scope():
+            handle = assessment_store.store_assessment(
+                alice, "binary_search", assessment_of(2)
+            )
+
+        with scope():
+            mine = assessment_store.get_assessment(alice, "binary_search", handle)
+        assert mine.questions[0].correct_option_id == "A"
+
+        def refusal(learner, concept_id, assessment_id):
+            try:
+                with scope():
+                    assessment_store.get_assessment(
+                        learner, concept_id, assessment_id
+                    )
+            except UnknownAssessment as exc:
+                return str(exc)
+            raise AssertionError("expected a refusal")
+
+        borrowed = refusal(bob, "binary_search", handle)
+        invented = refusal(bob, "binary_search", "made-up-handle")
+        wrong_concept = refusal(alice, "heaps", handle)
+        assert borrowed == invented == wrong_concept
+    finally:
+        remove(alice)
+        remove(bob)
+
+
+def test_a_video_job_belongs_to_the_learner_who_asked():
+    from app.db import video_job_repo
+
+    alice, bob = new_learner(), new_learner()
+    job = "a-lesson-0123456789abcdef"
+    try:
+        video_job_repo.record(alice, LessonVideo(
+            job_id=job, status="ready", video_url=f"/videos/{job}.mp4",
+            duration_seconds=12.0, has_audio=True,
+        ))
+
+        assert video_job_repo.owns(alice, job) is True
+        assert video_job_repo.owns(bob, job) is False
+        assert video_job_repo.find(bob, job) is None
+
+        found = video_job_repo.find(alice, job)
+        assert found.status == "ready"
+        assert found.has_audio is True
+    finally:
+        remove(alice)
+        remove(bob)
+
+
+# --------------------------------------------------------------------------
+# idempotency
+# --------------------------------------------------------------------------
+
+def claim(learner_id: str, handle: str, score: float = 0.5) -> None:
+    assessment_store.claim_submission(
+        learner_id=learner_id,
+        concept_id="binary_search",
+        assessment_id=handle,
+        answers={"assessment_id": handle, "answers": []},
+        score=score,
+        understanding="partial",
+        adaptation_action="re_explain",
+        evidence={"review": {}, "result": {}, "decision": {}},
+    )
+
+
+def issued(learner_id: str) -> str:
+    with scope():
+        return assessment_store.store_assessment(
+            learner_id, "binary_search", assessment_of(2)
+        )
+
+
+def test_a_sitting_can_only_be_claimed_once():
+    from app.services.assessment_store import (
+        SubmissionAlreadyRecorded as AlreadyRecorded,
+    )
+
+    learner_id = new_learner()
+    try:
+        handle = issued(learner_id)
+        with scope():
+            claim(learner_id, handle)
+
+        try:
+            with scope():
+                claim(learner_id, handle)
+        except AlreadyRecorded:
+            pass
+        else:
+            raise AssertionError("a second claim was accepted")
+    finally:
+        remove(learner_id)
+
+
+def test_a_claim_and_a_learner_update_commit_together():
+    """One transaction, so neither can land without the other.
+
+    The failure this prevents is the one that motivated the whole
+    design: mastery that moved with no record saying it did, which a
+    retry would then move again.
+    """
+    from app.services.assessment_store import (
+        SubmissionAlreadyRecorded as AlreadyRecorded,
+    )
+
+    learner_id = new_learner()
+    try:
+        handle = issued(learner_id)
+        with scope():
+            learner_model.update_learner_from_result(
+                learner_id=learner_id, concept=concept(),
+                assessment_result=result(0.5, "partial"),
+                adaptation_decision=decision(),
+            )
+            claim(learner_id, handle)
+
+        assert reload(learner_id).concept_progress["binary_search"].attempts == 1
+
+        # A second attempt at the same sitting: the claim loses, and the
+        # learner update that shared its transaction is rolled back with it.
+        try:
+            with scope():
+                learner_model.update_learner_from_result(
+                    learner_id=learner_id, concept=concept(),
+                    assessment_result=result(0.9, "mastered"),
+                    adaptation_decision=decision(),
+                )
+                claim(learner_id, handle)
+        except AlreadyRecorded:
+            pass
+        else:
+            raise AssertionError("a second claim was accepted")
+
+        after = reload(learner_id).concept_progress["binary_search"]
+        assert after.attempts == 1, "the rolled-back update was committed"
+        assert after.mastery_score == 0.5
+        assert len(reload(learner_id).learning_history) == 1
+    finally:
+        remove(learner_id)
+
+
+def test_idempotency_survives_a_restart():
+    """The reason this is a table and not a dictionary."""
+    from app.services.assessment_store import (
+        SubmissionAlreadyRecorded as AlreadyRecorded,
+    )
+
+    learner_id = new_learner()
+    try:
+        handle = issued(learner_id)
+        with scope():
+            learner_model.update_learner_from_result(
+                learner_id=learner_id, concept=concept(),
+                assessment_result=result(0.5, "partial"),
+                adaptation_decision=decision(),
+            )
+            claim(learner_id, handle)
+            assessment_store.complete_submission(
+                learner_id, "binary_search", handle, {"next_lesson": {
+                    "status": "not_required", "reason": None}},
+            )
+
+        forget_the_database()
+        use_the_real_database()
+
+        with scope():
+            found = assessment_store.recorded_submission(
+                learner_id, "binary_search", handle
+            )
+        assert found is not None, "the process forgot a committed submission"
+        assert found.outcome == {
+            "next_lesson": {"status": "not_required", "reason": None}
+        }
+
+        try:
+            with scope():
+                claim(learner_id, handle)
+        except AlreadyRecorded:
+            pass
+        else:
+            raise AssertionError("a restart reopened a settled sitting")
+
+        assert reload(learner_id).concept_progress["binary_search"].attempts == 1
+    finally:
+        remove(learner_id)
+
+
+def test_a_submission_with_no_outcome_is_still_a_submission():
+    """A request that died before building the follow-up lesson.
+
+    The attempt is committed and must not be marked again; what is
+    missing is only the teaching that was going to come after it.
+    """
+    learner_id = new_learner()
+    try:
+        handle = issued(learner_id)
+        with scope():
+            claim(learner_id, handle)
+
+        with scope():
+            found = assessment_store.recorded_submission(
+                learner_id, "binary_search", handle
+            )
+        assert found is not None
+        assert found.outcome is None
+        assert found.evidence == {"review": {}, "result": {}, "decision": {}}
+    finally:
+        remove(learner_id)
+
+
+def test_two_simultaneous_submissions_record_one_attempt():
+    """Concurrency, decided by the database rather than by timing.
+
+    Both threads mark, both try to claim, and the primary key lets
+    exactly one through. The loser's learner update is rolled back with
+    its claim, so the attempt is counted once however the race goes.
+    """
+    from app.db.session import session_scope
+    from app.services.assessment_store import (
+        SubmissionAlreadyRecorded as AlreadyRecorded,
+    )
+
+    learner_id = new_learner()
+    try:
+        handle = issued(learner_id)
+        outcomes: list[str] = []
+        barrier = threading.Barrier(2)
+
+        def submit():
+            barrier.wait()
+            try:
+                with session_scope():
+                    learner_model.update_learner_from_result(
+                        learner_id=learner_id, concept=concept(),
+                        assessment_result=result(0.5, "partial"),
+                        adaptation_decision=decision(),
+                    )
+                    claim(learner_id, handle)
+                outcomes.append("claimed")
+            except AlreadyRecorded:
+                outcomes.append("replayed")
+            except Exception as exc:  # noqa: BLE001
+                outcomes.append(f"error:{type(exc).__name__}")
+
+        threads = [threading.Thread(target=submit) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=60)
+
+        assert outcomes.count("claimed") == 1, outcomes
+        assert reload(learner_id).concept_progress["binary_search"].attempts == 1
+        assert len(reload(learner_id).learning_history) == 1
+    finally:
+        remove(learner_id)
+
+
+# --------------------------------------------------------------------------
+# the guard itself
+# --------------------------------------------------------------------------
+
+def test_the_rest_of_the_suite_cannot_reach_this_database():
+    """The guard other test files install, asserted rather than assumed."""
+    no_database.install()
+    try:
+        from app.db.session import is_configured
+
+        assert is_configured() is False
+    finally:
+        use_the_real_database()
+
+
+if __name__ == "__main__":
+    from no_database import install as close_database
+    from no_gemini import install as close_gemini
+
+    close_gemini()
+    close_database()
+
+    if not database_available():
+        print(f"SKIPPED — {SKIPPED}")
+        print("\n0/0 passed")
+        sys.exit(0)
+
+    use_the_real_database()
+
+    tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
+    failures = 0
+    try:
+        for test in tests:
+            try:
+                test()
+            except AssertionError as exc:
+                failures += 1
+                print(f"[FAIL] {test.__name__}\n       {exc}")
+            except Exception as exc:  # noqa: BLE001
+                failures += 1
+                print(
+                    f"[ERROR] {test.__name__}\n        "
+                    f"{type(exc).__name__}: {exc}"
+                )
+            else:
+                print(f"[PASS] {test.__name__}")
+    finally:
+        forget_the_database()
+
+    print(f"\n{len(tests) - failures}/{len(tests)} passed")
+    sys.exit(1 if failures else 0)

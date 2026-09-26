@@ -417,9 +417,11 @@ def test_the_lesson_model_still_carries_nothing_about_audio():
 
 
 def test_no_gemini_call_happens_while_narrating_or_rendering():
-    from no_gemini import install
+    from no_database import install as close_database
+    from no_gemini import install as close_gemini
 
-    install()
+    close_gemini()
+    close_database()
     directory = temp_storage()
     previous = tts.use_speech(FakeSpeech(seconds=0.5))
     try:

@@ -1,84 +1,168 @@
-import { useState } from "react";
-import { MentorApiError, startLearning, submitAssessment } from "./api/mentorApi";
+import { useEffect, useState } from "react";
+import {
+  MentorApiError,
+  correlationId,
+  startLearning,
+  submitAssessment,
+} from "./api/mentorApi";
 import type {
   AdaptationOutcome,
   LearningSession,
   OptionId,
-  SubmittedAnswer,
 } from "./api/types";
 import { AppShell, ErrorState } from "./components/AppShell";
 import { AdaptationView } from "./components/AdaptationView";
 import { AssessmentResultView } from "./components/AssessmentResultView";
 import { AssessmentView } from "./components/AssessmentView";
+import { AuthScreen, AuthUnconfigured } from "./components/AuthScreen";
 import { ConceptExplanationView } from "./components/ConceptExplanationView";
+import { DemoDetails } from "./components/DemoDetails";
 import { LearningInput } from "./components/LearningInput";
+import { LearningJourney } from "./components/LearningJourney";
 import { LearningLoading } from "./components/LearningLoading";
 import { LearningModeChoice } from "./components/LearningModeChoice";
 import type { LearningMode } from "./components/LearningModeChoice";
 import { LearningPlanView } from "./components/LearningPlanView";
 import { MentorUnderstands } from "./components/MentorUnderstands";
+import { NextLessonView } from "./components/NextLessonView";
 import { VideoLessonView } from "./components/VideoLessonView";
 import { useLessonVideo } from "./components/useLessonVideo";
 import { VisualExplanationView } from "./components/VisualExplanationView";
+import { nextLessonView } from "./lib/nextLesson";
+import { displayName, phaseFor, userId } from "./lib/session";
+import { buildAnswers } from "./lib/submission";
+import type { Session } from "./lib/supabase";
+import {
+  currentSession,
+  isConfigured,
+  onAuthChange,
+  signOut,
+} from "./lib/supabase";
 
 /**
  * Session state only.
  *
- * Deliberately absent: mastery, misconceptions, learner history, marking,
- * adaptation logic. Those live in the backend, and a second copy here
- * would be a copy that drifts. The browser holds the last responses so it
- * can render them and hand the session objects back on submit, plus two
- * things that are genuinely its own — which explanation is on screen, and
- * which options the learner has ticked so far.
+ * Two different senses of "session" meet in this file and are kept
+ * apart. The authentication session belongs to Supabase, which stores
+ * it, refreshes it and says when it changes; all this component does is
+ * ask whether there is one. The learning session — here called `lesson`
+ * — is a response from Mentor's API, held so it can be rendered and
+ * handed back on submit.
+ *
+ * Deliberately absent: mastery, misconceptions, learner history,
+ * marking, adaptation logic, and any notion of who the learner is
+ * beyond what Supabase says. Those live in the backend, and a second
+ * copy here would be a copy that drifts. What the browser genuinely
+ * owns is three things — which explanation is on screen, which options
+ * have been ticked, and how a failed request should be offered back.
  *
  * The flow:
- *   input -> loading -> understand -> learn (text | visual) -> result
+ *   sign in -> input -> loading -> understand -> learn (text | visual)
+ *   -> submit -> review -> adaptation -> next lesson (generated,
+ *   not_required or unavailable)
+ *
+ * Why a failed submission is treated carefully: the backend commits the
+ * learner's attempt before building whatever comes next, so a request
+ * can fail with the evidence already recorded. Resubmitting the same
+ * assessment handle is safe — the backend replays the first outcome
+ * rather than counting a second attempt — but it is offered once, on a
+ * button, and never sent automatically.
  */
 
 type Phase = "input" | "loading" | "session";
 
+/** How a failed /learn/respond should be offered back to the learner. */
+interface SubmitFailure {
+  message: string;
+  /** False when retrying cannot work: a dead session, or a lost assessment. */
+  retryable: boolean;
+}
+
 export default function App() {
-  const [learnerId, setLearnerId] = useState("L001");
+  // Supabase owns the session; this only mirrors it. `checked` is what
+  // separates "nobody is signed in" from "we have not looked yet", and
+  // without it a refresh flashes the login screen at somebody who is
+  // perfectly well signed in.
+  const [session, setSession] = useState<Session | null>(null);
+  const [checked, setChecked] = useState(false);
+
   const [phase, setPhase] = useState<Phase>("input");
   const [hasLearnedBefore, setHasLearnedBefore] = useState(false);
 
   const [request, setRequest] = useState("");
-  const [session, setSession] = useState<LearningSession | null>(null);
+  const [lesson, setLesson] = useState<LearningSession | null>(null);
 
   // Null until the learner picks — that is what makes it their choice.
   const [mode, setMode] = useState<LearningMode | null>(null);
 
   // Visual mode plays the rendered video by default. A learner can drop
   // to the interactive frames — same lesson, stepped by hand — and a
-  // failed render sends them there automatically.
-  const [preferInteractive, setPreferInteractive] = useState(false);
+  // failed render sends them there. Tracked separately for the two
+  // lessons, so falling back on the first does not pre-empt the second.
+  const [interactiveLesson, setInteractiveLesson] = useState(false);
+  const [interactiveNext, setInteractiveNext] = useState(false);
 
   const [answers, setAnswers] = useState<Record<number, OptionId>>({});
   const [submitting, setSubmitting] = useState(false);
   const [outcome, setOutcome] = useState<AdaptationOutcome | null>(null);
   const [showingNext, setShowingNext] = useState(false);
 
-  const [error, setError] = useState<string | null>(null);
+  const [startError, setStartError] = useState<string | null>(null);
+  const [submitError, setSubmitError] = useState<SubmitFailure | null>(null);
+  const [lastCorrelation, setLastCorrelation] = useState<string | null>(null);
 
-  async function handleStart(prompt: string) {
-    setRequest(prompt);
-    setError(null);
+  // Read the stored session once, then follow it. The listener covers a
+  // token refresh, a sign-out in another tab, and an expiry — none of
+  // which this component should have to poll for.
+  useEffect(() => {
+    let cancelled = false;
+
+    void currentSession().then((found) => {
+      if (cancelled) return;
+      setSession(found);
+      setChecked(true);
+    });
+
+    const stop = onAuthChange((next) => {
+      if (cancelled) return;
+      setSession(next);
+      setChecked(true);
+    });
+
+    return () => {
+      cancelled = true;
+      stop();
+    };
+  }, []);
+
+  function clearSession() {
+    setLesson(null);
     setOutcome(null);
     setAnswers({});
     setMode(null);
-    setPreferInteractive(false);
+    setInteractiveLesson(false);
+    setInteractiveNext(false);
     setShowingNext(false);
-    setSession(null);
+    setSubmitError(null);
+  }
+
+  async function handleStart(prompt: string) {
+    setRequest(prompt);
+    setStartError(null);
+    clearSession();
     setPhase("loading");
 
     try {
-      // The prompt goes as typed. No parsing, no concept detection.
-      const next = await startLearning(learnerId.trim(), prompt);
-      setSession(next);
+      // The prompt goes as typed. No parsing, no concept detection, and
+      // no identity: the access token says who is asking.
+      const next = await startLearning(prompt);
+      setLastCorrelation(correlationId());
+      setLesson(next);
       setPhase("session");
       setHasLearnedBefore(true);
     } catch (caught) {
-      setError(
+      setLastCorrelation(correlationId());
+      setStartError(
         caught instanceof MentorApiError
           ? caught.message
           : "Something went wrong starting this session. Please try again.",
@@ -88,95 +172,116 @@ export default function App() {
   }
 
   async function handleSubmitAssessment() {
-    if (!session || submitting) return;
+    if (!lesson || submitting) return;
 
-    const questions = session.assessment.questions;
+    const questions = lesson.assessment.questions;
     if (questions.length === 0) return;
 
-    // Every answer in one request: one sitting is one learning attempt.
-    const submitted: SubmittedAnswer[] = questions.map((question) => ({
-      number: question.number,
-      selected_option_id: answers[question.number] ?? null,
-    }));
-
     setSubmitting(true);
-    setError(null);
+    setSubmitError(null);
 
     try {
       // The session objects go back exactly as they arrived; the
       // assessment goes back as the handle it was given, because its
-      // answer key never came to the browser.
+      // answer key never came to the browser. Every answer travels in
+      // this one request: one sitting is one learning attempt.
       const next = await submitAssessment({
-        learner_id: learnerId.trim(),
-        concept: session.concept,
-        plan: session.plan,
-        visual_explanation: session.visual_explanation,
+        concept: lesson.concept,
+        plan: lesson.plan,
+        visual_explanation: lesson.visual_explanation,
         submission: {
-          assessment_id: session.assessment.assessment_id,
-          answers: submitted,
+          assessment_id: lesson.assessment.assessment_id,
+          answers: buildAnswers(lesson.assessment, answers),
         },
       });
+      setLastCorrelation(correlationId());
       setOutcome(next);
       setShowingNext(false);
+      setInteractiveNext(false);
     } catch (caught) {
-      setError(
-        caught instanceof MentorApiError
-          ? caught.message
-          : "Something went wrong marking your answers. Please try again.",
-      );
+      setLastCorrelation(correlationId());
+      setSubmitError(describeSubmitFailure(caught));
     } finally {
       setSubmitting(false);
     }
   }
 
   function handleLearnSomethingElse() {
-    // The learner ID is kept on purpose: it is what lets the backend
-    // build on what this person has already studied.
     setPhase("input");
-    setSession(null);
-    setOutcome(null);
-    setAnswers({});
-    setMode(null);
-    setPreferInteractive(false);
-    setShowingNext(false);
+    clearSession();
     setRequest("");
-    setError(null);
+    setStartError(null);
   }
 
-  // Both videos are followed until they settle. The hooks run on
-  // every render, so they cannot sit inside the JSX branches that
-  // decide which one is on screen.
-  const sessionVideo = useLessonVideo(session?.video ?? null);
+  /** Ask for the same concept again. /learn records nothing, so this is safe. */
+  function handleTryConceptAgain() {
+    if (request.trim()) void handleStart(request);
+  }
+
+  async function handleSignOut() {
+    // Clear what is on screen before the session goes, so a stale lesson
+    // cannot be left rendered behind the login form.
+    clearSession();
+    setPhase("input");
+    setRequest("");
+    setStartError(null);
+    setHasLearnedBefore(false);
+    await signOut();
+  }
+
+  // Both videos are followed until they settle. The hooks run on every
+  // render, so they cannot sit inside the JSX branches that decide which
+  // one is on screen — or behind the authentication gate below.
+  const sessionVideo = useLessonVideo(lesson?.video ?? null);
   const adaptedVideo = useLessonVideo(outcome?.next_video ?? null);
 
-  const nextExplanation = outcome?.next_visual_explanation ?? null;
-  const nextIsHarder = outcome?.decision.action === "increase_difficulty";
-  const learning = session !== null && mode !== null;
+  const learning = lesson !== null && mode !== null;
+  const next = outcome ? nextLessonView(outcome) : null;
 
-  // What Continue does depends on what the backend actually produced.
-  // move_to_next and reassess return a decision and no new content, so
-  // the only honest thing to offer there is a fresh concept.
-  let onContinue: (() => void) | undefined;
-  if (!nextExplanation) {
-    onContinue = handleLearnSomethingElse;
-  } else if (!showingNext) {
-    onContinue = () => setShowingNext(true);
+  // Continue only means something when there is a generated lesson
+  // waiting to be revealed. For the other two states NextLessonView
+  // offers the actions that actually apply, so nothing is duplicated.
+  const onContinue =
+    next?.kind === "generated" && !showingNext
+      ? () => setShowingNext(true)
+      : undefined;
+
+  const auth = phaseFor(session, checked, isConfigured());
+
+  // Nothing below this gate renders without a session, which is the
+  // point: the learning interface is not reachable by a browser that has
+  // not authenticated, and the API behind it would refuse anyway.
+  if (auth !== "signed-in") {
+    return (
+      <AppShell account={null}>
+        {auth === "unconfigured" && <AuthUnconfigured />}
+        {auth === "signed-out" && <AuthScreen />}
+        {auth === "checking" && (
+          <div className="auth appear" role="status" aria-live="polite">
+            <p className="hint">Checking your session…</p>
+          </div>
+        )}
+      </AppShell>
+    );
   }
 
   return (
-    <AppShell learnerId={phase === "input" && !hasLearnedBefore ? null : learnerId}>
+    <AppShell account={displayName(session)} onSignOut={handleSignOut}>
       {phase === "loading" && <LearningLoading />}
 
       {phase === "input" && (
         <>
-          {error && (
+          {startError && (
             <div style={{ marginBottom: 24 }}>
-              <ErrorState title="Mentor couldn't start" message={error} />
+              <ErrorState
+                title="Mentor couldn't start"
+                message={startError}
+                onRetry={request.trim() ? handleTryConceptAgain : undefined}
+                retryLabel="Try that request again"
+              />
             </div>
           )}
           <LearningInput
-            learnerId={learnerId}
-            onLearnerIdChange={setLearnerId}
             onSubmit={handleStart}
             busy={false}
             returning={hasLearnedBefore}
@@ -184,16 +289,16 @@ export default function App() {
         </>
       )}
 
-      {phase === "session" && session && (
+      {phase === "session" && lesson && (
         <>
           <MentorUnderstandsSection
             request={request}
-            session={session}
+            lesson={lesson}
             compact={learning}
           />
 
           {!learning && (
-            <LearningModeChoice plan={session.plan} onChoose={setMode} />
+            <LearningModeChoice plan={lesson.plan} onChoose={setMode} />
           )}
 
           {learning && (
@@ -217,25 +322,25 @@ export default function App() {
                 </div>
 
                 {mode === "text" ? (
-                  <ConceptExplanationView explanation={session.explanation} />
-                ) : sessionVideo && !preferInteractive ? (
+                  <ConceptExplanationView explanation={lesson.explanation} />
+                ) : sessionVideo.video && !interactiveLesson ? (
                   <VideoLessonView
-                    video={sessionVideo}
-                    onUseInteractive={() => setPreferInteractive(true)}
+                    state={sessionVideo}
+                    onUseInteractive={() => setInteractiveLesson(true)}
                   />
                 ) : (
                   <VisualExplanationView
-                    explanation={session.visual_explanation}
-                    resetKey={`initial-${session.concept.concept}`}
+                    explanation={lesson.visual_explanation}
+                    resetKey={`initial-${lesson.concept.concept}`}
                   />
                 )}
               </section>
 
-              <LearningPlanView plan={session.plan} />
+              <LearningPlanView plan={lesson.plan} />
 
               {!outcome && (
                 <AssessmentView
-                  assessment={session.assessment}
+                  assessment={lesson.assessment}
                   answers={answers}
                   onSelect={(number, option) =>
                     setAnswers((current) => ({ ...current, [number]: option }))
@@ -247,57 +352,73 @@ export default function App() {
             </>
           )}
 
-          {error && (
+          {submitError && (
             <section className="appear">
-              <ErrorState title="Mentor couldn't respond" message={error} />
+              <ErrorState
+                title="Mentor couldn't mark your answers"
+                message={submitError.message}
+                onRetry={
+                  submitError.retryable
+                    ? handleSubmitAssessment
+                    : handleTryConceptAgain
+                }
+                retryLabel={
+                  submitError.retryable
+                    ? "Try marking again"
+                    : "Start this concept again"
+                }
+              />
             </section>
           )}
 
-          {outcome && (
+          {outcome && next && (
             <>
               <AssessmentResultView
                 review={outcome.review}
                 result={outcome.result}
               />
 
-              <AdaptationView
-                decision={outcome.decision}
-                onContinue={onContinue}
-              />
+              <LearningJourney concept={lesson.concept} outcome={outcome} />
 
-              {nextExplanation && showingNext && (
-                <section className="appear">
-                  <p className="eyebrow">
-                    {nextIsHarder
-                      ? "Mentor's harder explanation"
-                      : "Mentor's next explanation"}
-                  </p>
-                  {/* The adapted lesson gets its own video. The same two
-                      components serve it, whichever action produced it. */}
-                  {adaptedVideo && !preferInteractive ? (
-                    <VideoLessonView
-                      video={adaptedVideo}
-                      onUseInteractive={() => setPreferInteractive(true)}
-                    />
-                  ) : (
-                    <VisualExplanationView
-                      explanation={nextExplanation}
-                      resetKey={`next-${nextExplanation.title}`}
-                    />
-                  )}
-                </section>
+              <AdaptationView outcome={outcome} onContinue={onContinue} />
+
+              {(next.kind !== "generated" || showingNext) && (
+                <NextLessonView
+                  view={next}
+                  videoState={adaptedVideo}
+                  preferInteractive={interactiveNext}
+                  onUseInteractive={() => setInteractiveNext(true)}
+                  onTryConceptAgain={handleTryConceptAgain}
+                  onLearnSomethingElse={handleLearnSomethingElse}
+                />
               )}
-
-              <section className="appear">
-                <button
-                  type="button"
-                  className="btn btn-secondary"
-                  onClick={handleLearnSomethingElse}
-                >
-                  Learn another thing
-                </button>
-              </section>
             </>
+          )}
+
+          {learning && (
+            <section className="appear">
+              <DemoDetails
+                userId={userId(session)}
+                account={displayName(session)}
+                session={lesson}
+                outcome={outcome}
+                sessionVideo={sessionVideo}
+                adaptedVideo={adaptedVideo}
+                correlationId={lastCorrelation}
+              />
+            </section>
+          )}
+
+          {outcome && (
+            <section className="appear">
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={handleLearnSomethingElse}
+              >
+                Learn another thing
+              </button>
+            </section>
           )}
         </>
       )}
@@ -306,19 +427,61 @@ export default function App() {
 }
 
 /**
+ * Turn a failed submission into something the learner can act on.
+ *
+ * Three cases, and the distinctions matter.
+ *
+ * A 401 means the session ended — expired, or signed out in another
+ * tab. Retrying with the same dead credential fails identically, and
+ * the auth listener is already swapping the screen, so nothing is
+ * offered.
+ *
+ * A 404 means the server has no record of the assessment handle: either
+ * it restarted with the in-memory store, or the handle is not this
+ * learner's. Retrying cannot bring it back either.
+ *
+ * Everything else is worth one more attempt, and the backend's
+ * idempotency makes that attempt harmless if the first one landed.
+ */
+function describeSubmitFailure(caught: unknown): SubmitFailure {
+  if (caught instanceof MentorApiError && caught.unauthenticated) {
+    return { message: caught.message, retryable: false };
+  }
+
+  if (caught instanceof MentorApiError && caught.status === 404) {
+    return {
+      message:
+        "This assessment is no longer available on the server, which " +
+        "usually means it restarted. Your answers weren't recorded — you " +
+        "can start this concept again.",
+      retryable: false,
+    };
+  }
+
+  if (caught instanceof MentorApiError) {
+    return { message: caught.message, retryable: true };
+  }
+
+  return {
+    message: "Something went wrong marking your answers. Please try again.",
+    retryable: true,
+  };
+}
+
+/**
  * How Mentor read the request, full size while it is the only thing on
  * screen and condensed to one line once the learner is actually learning.
  */
 function MentorUnderstandsSection({
   request,
-  session,
+  lesson,
   compact,
 }: {
   request: string;
-  session: LearningSession;
+  lesson: LearningSession;
   compact: boolean;
 }) {
-  const { concept } = session;
+  const { concept } = lesson;
 
   if (compact) {
     return (

@@ -77,6 +77,51 @@ export interface VisualExplanation {
   steps: VisualStep[];
 }
 
+/**
+ * The semantic lesson the frames and the video were both produced from.
+ *
+ * Carried alongside `visual_explanation`, which is a projection of it.
+ * The browser does not draw this — the backend renders it to MP4 — but
+ * it is what `POST /evaluation/lesson` takes, so the developer panel
+ * needs its shape.
+ */
+export type LessonElementKind =
+  | "array"
+  | "text"
+  | "pointer"
+  | "label"
+  | "group"
+  | "arrow"
+  | "code"
+  | "stack"
+  | "node";
+
+export type LessonVisualState = "default" | "highlighted" | "active" | "muted";
+
+export interface LessonElement {
+  id: string;
+  kind: LessonElementKind;
+  value: string;
+  state: LessonVisualState;
+  parent_id: string | null;
+  target_id: string | null;
+}
+
+export interface LessonScene {
+  scene_id: string;
+  purpose: "setup" | "step" | "contrast" | "result" | "recap";
+  elements: LessonElement[];
+  caption: string;
+  narration: string;
+  emphasis: "normal" | "key";
+}
+
+export interface VisualLesson {
+  title: string;
+  introduction: string;
+  scenes: LessonScene[];
+}
+
 export interface AnswerOption {
   id: OptionId;
   text: string;
@@ -143,7 +188,7 @@ export interface LearningSession {
   plan: LearningPlan;
   visual_explanation: VisualExplanation;
   /** The semantic lesson the video and the frames both came from. */
-  visual_lesson: unknown | null;
+  visual_lesson: VisualLesson | null;
   video: LessonVideo | null;
   assessment: LearnerAssessment;
   learner_context: LearnerContext;
@@ -206,6 +251,51 @@ export interface LearnerProfile {
   learning_history: unknown[];
 }
 
+/**
+ * Whether the teaching that follows an attempt was actually produced.
+ *
+ * Three outcomes, and the null on `next_visual_explanation` cannot tell
+ * them apart on its own:
+ *
+ *   generated     a new lesson exists and is on `next_visual_explanation`
+ *   not_required  the decision called for no new teaching at all
+ *   unavailable   it was attempted and failed — the marked result still
+ *                 stands, and only the follow-up lesson is missing
+ *
+ * The last two must never be rendered as the same thing.
+ */
+export type NextLessonStatus = "generated" | "not_required" | "unavailable";
+
+export interface NextLessonState {
+  status: NextLessonStatus;
+  /** A learner-safe sentence, set only when the status is 'unavailable'. */
+  reason: string | null;
+}
+
+/**
+ * What changed between the lesson just taught and the one that follows.
+ *
+ * Inspection metadata. Two fields are marked INTERNAL by the backend and
+ * are shown only in the collapsed developer panel, never as learner-
+ * facing prose: telling someone "you hold misconception X" is both
+ * presumptuous and unnecessary, since the next lesson already addresses
+ * it.
+ */
+export interface AdaptationTrace {
+  action: AdaptationAction;
+  previous_lesson_title: string | null;
+  next_lesson_title: string | null;
+  previous_explanation_style: string | null;
+  next_explanation_style: string | null;
+  /** INTERNAL. Developer panel only. */
+  targeted_misconception: string | null;
+  difficulty: string | null;
+  /** INTERNAL. Developer panel only. */
+  active_misconceptions_before: string[];
+  mastery_before: number | null;
+  mastery_after: number | null;
+}
+
 /** Response of POST /learn/respond */
 export interface AdaptationOutcome {
   review: AssessmentReview;
@@ -213,13 +303,50 @@ export interface AdaptationOutcome {
   decision: AdaptationDecision;
   learner: LearnerProfile;
   next_visual_explanation: VisualExplanation | null;
+  /** The semantic lesson `next_visual_explanation` was projected from. */
+  next_visual_lesson: VisualLesson | null;
   /** Null whenever the decision produced no new teaching content. */
   next_video: LessonVideo | null;
+  /** Why `next_visual_explanation` is or is not present. */
+  next_lesson: NextLessonState;
+  trace: AdaptationTrace | null;
 }
 
-/** Request body of POST /learn */
+/** One named, deterministic observation from POST /evaluation/lesson. */
+export type CheckSeverity = "pass" | "warn" | "fail";
+
+export interface EvaluationCheck {
+  name: string;
+  severity: CheckSeverity;
+  detail: string;
+}
+
+/**
+ * Response of POST /evaluation/lesson.
+ *
+ * Note what is absent: there is no score, percentage or rating, because
+ * the backend deliberately produces none. `passed` is simply "nothing
+ * failed"; warnings are things worth a human's attention that are not
+ * defects.
+ */
+export interface LessonEvaluation {
+  subject: string;
+  passed: boolean;
+  summary: string;
+  checks: EvaluationCheck[];
+  metrics: Record<string, number | string>;
+}
+
+/**
+ * Request body of POST /learn.
+ *
+ * There is no learner id here, and its absence is the contract rather
+ * than an omission. It used to be a field the browser filled in, which
+ * meant the caller chose whose progress a request read and wrote. The
+ * backend now derives that from the verified access token, so there is
+ * nothing to send.
+ */
 export interface LearnRequest {
-  learner_id: string;
   prompt: string;
 }
 
@@ -244,12 +371,14 @@ export interface AssessmentSubmission {
  * Request body of POST /learn/respond.
  *
  * The backend is stateless per request apart from the learner model and
- * the pending assessment, so the client hands back the session objects it
+ * the stored assessment, so the client hands back the session objects it
  * was given, unmodified. The assessment is named by handle rather than
- * sent back, because the browser was never given its answer key.
+ * sent back, because the browser was never given its answer key — and
+ * that handle is looked up against the authenticated user, so naming
+ * somebody else's gets the same refusal as naming one that never
+ * existed.
  */
 export interface RespondRequest {
-  learner_id: string;
   concept: ConceptAnalysis;
   plan: LearningPlan;
   visual_explanation: VisualExplanation;

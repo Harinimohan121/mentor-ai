@@ -204,7 +204,7 @@ def install_stubs(concept_name="Binary Search"):
         captured["adapt_visual"] = v
         return captured.get("stub_decision", decision())
 
-    def _video(lesson):
+    def _video(lesson, learner_id=None):
         captured["video_calls"] = captured.get("video_calls", 0) + 1
         captured["video_lesson"] = lesson
         return LessonVideo(
@@ -1043,14 +1043,22 @@ def test_the_adaptation_agent_receives_only_the_projection():
 
 
 def test_the_browser_round_trip_is_unchanged():
-    """§18 — RespondRequest must still carry only the old visual shape."""
+    """§18 — RespondRequest must still carry only the old visual shape.
+
+    `learner_id` has gone from this set, and its absence is the point
+    rather than a relaxation. The browser used to name the learner whose
+    progress a submission moved; identity now comes from the verified
+    token, so there is no field here for a caller to put somebody else's
+    id in. The visual contract itself is unchanged.
+    """
     import main
 
     fields = main.RespondRequest.model_fields
     assert set(fields) == {
-        "learner_id", "concept", "plan", "visual_explanation", "submission"
+        "concept", "plan", "visual_explanation", "submission"
     }
     assert fields["visual_explanation"].annotation is VisualExplanation
+    assert "learner_id" not in main.LearnRequest.model_fields
 
 
 def test_no_learner_facing_route_carries_a_visual_lesson():
@@ -1085,27 +1093,46 @@ def test_main_stayed_http_only():
     assert "for_frames" not in source
 
 
-def test_the_frontend_was_not_changed_to_accommodate_this():
-    """§19 — the learner sees exactly what they saw before.
+def test_the_frontend_draws_frames_and_never_the_semantic_lesson():
+    """§19 — the projection is still what gets drawn.
 
-    The frontend's mirror of the contract must still describe the frame
-    shape, and must not have grown a lesson type.
+    Originally this asserted the frontend had no lesson type at all,
+    which held for as long as nothing in the browser had any use for
+    one. It now does: POST /evaluation/lesson takes a VisualLesson in
+    its body, so the developer panel needs the shape to send it.
+
+    The property that actually mattered is unchanged and is what is
+    checked here. The frame contract still exists, and no component
+    reads a scene — LessonScene appears in the type mirror and nowhere
+    else, so nothing in the browser has quietly started interpreting
+    the semantic lesson instead of the projection built from it.
     """
-    types = (BACKEND.parent / "frontend" / "src" / "api" / "types.ts").read_text(
-        encoding="utf-8"
-    )
-    assert "VisualLesson" not in types
-    assert "LessonScene" not in types
+    frontend = BACKEND.parent / "frontend" / "src"
+    types = (frontend / "api" / "types.ts").read_text(encoding="utf-8")
     assert "interface VisualExplanation" in types
     assert "interface VisualStep" in types
     assert "interface VisualElement" in types
 
+    for path in frontend.rglob("*.ts*"):
+        if path.name == "types.ts" or "test" in path.parts:
+            continue
+        text = path.read_text(encoding="utf-8")
+        assert "LessonScene" not in text, f"{path.name} reads scenes"
+
+    player = (frontend / "components" / "VisualExplanationView.tsx").read_text(
+        encoding="utf-8"
+    )
+    assert "VisualLesson" not in player
+    assert "explanation.steps" in player
+
 
 if __name__ == "__main__":
     # Close the route to the live API before a single test runs.
-    from no_gemini import install
+    from no_database import install as close_database
+    from no_gemini import install as close_gemini
 
-    install()
+    close_gemini()
+    close_database()
 
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     failures = 0

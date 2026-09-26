@@ -6,6 +6,10 @@ import { useState } from "react";
  * Whatever is typed here is sent verbatim to /learn. Nothing on this
  * screen narrows it to a topic — identifying the concept is the Concept
  * Analysis Agent's job, and doing it here would quietly overrule it.
+ *
+ * There is no learner field any more. Who is asking comes from the
+ * signed-in session, so there is nothing here for somebody to type
+ * somebody else's identity into.
  */
 
 const EXAMPLES = [
@@ -15,24 +19,16 @@ const EXAMPLES = [
 ];
 
 interface Props {
-  learnerId: string;
-  onLearnerIdChange: (value: string) => void;
   onSubmit: (prompt: string) => void;
   busy: boolean;
   /** Set on a repeat visit, so the learner knows their history carries over. */
   returning: boolean;
 }
 
-export function LearningInput({
-  learnerId,
-  onLearnerIdChange,
-  onSubmit,
-  busy,
-  returning,
-}: Props) {
+export function LearningInput({ onSubmit, busy, returning }: Props) {
   const [prompt, setPrompt] = useState("");
 
-  const ready = learnerId.trim().length > 0 && prompt.trim().length > 0;
+  const ready = prompt.trim().length > 0;
 
   function handleSubmit(event: React.FormEvent) {
     event.preventDefault();
@@ -47,26 +43,10 @@ export function LearningInput({
         <p>
           Tell Mentor what you're trying to learn. Your learning path will
           adapt to your responses.
+          {returning
+            ? " Everything you've studied before is still on your account."
+            : ""}
         </p>
-      </div>
-
-      <div className="field">
-        <label htmlFor="learner-id">Learner ID</label>
-        <input
-          id="learner-id"
-          className="input"
-          value={learnerId}
-          onChange={(event) => onLearnerIdChange(event.target.value)}
-          disabled={busy || returning}
-          spellCheck={false}
-          autoComplete="off"
-        />
-        {returning && (
-          <span className="hint">
-            Kept from your last session so Mentor can build on what you've
-            already studied.
-          </span>
-        )}
       </div>
 
       <div className="field">

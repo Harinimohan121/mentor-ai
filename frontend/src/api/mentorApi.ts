@@ -5,29 +5,110 @@
  * response beyond turning failures into messages a learner can read.
  * No grading, no concept detection, no model calls happen in the
  * browser — the backend owns all of that.
+ *
+ * Every protected request carries the Supabase access token, attached
+ * here and nowhere else. Note what is NOT sent with it: a learner id.
+ * The browser used to name whose progress a request touched, which
+ * meant the caller chose. The backend now takes that from the token it
+ * verifies, so there is nothing to send and nothing to forge.
+ *
+ * The token is fetched per request rather than cached, because
+ * `getSession()` refreshes an expired one before handing it back — so a
+ * tab left open overnight recovers on its next request instead of
+ * failing with a 401 nobody can explain.
  */
 
+import { accessToken } from "../lib/supabase";
 import type {
   AdaptationOutcome,
   LearningSession,
   LearnRequest,
+  LessonEvaluation,
   LessonVideo,
   RespondRequest,
+  VisualLesson,
 } from "./types";
 
+// `import.meta.env` is always there under Vite; the optional chain is
+// for anything else that loads this module, such as the render tests,
+// where the default is the right answer anyway.
 const BASE_URL = (
-  import.meta.env.VITE_MENTOR_API_URL ?? "http://127.0.0.1:8000"
+  import.meta.env?.VITE_MENTOR_API_URL ?? "http://127.0.0.1:8000"
 ).replace(/\/$/, "");
 
-/** A failure already phrased for the learner, with detail kept for the console. */
+/**
+ * A failure already phrased for the learner, with detail kept for the
+ * console.
+ *
+ * `status` is the HTTP code, or null when the request never reached the
+ * server. Callers branch on it to tell apart the two failures a learner
+ * has to handle differently: a 404 from /learn/respond means the
+ * assessment is no longer on the server and retrying will never work,
+ * while a 500 or a transport error may well succeed on a second try.
+ */
 export class MentorApiError extends Error {
   readonly detail: string | undefined;
+  readonly status: number | null;
 
-  constructor(message: string, detail?: string) {
+  constructor(message: string, status: number | null, detail?: string) {
     super(message);
     this.name = "MentorApiError";
+    this.status = status;
     this.detail = detail;
   }
+
+  /** True when the server was never reached: down, DNS, CORS, offline. */
+  get unreachable(): boolean {
+    return this.status === null;
+  }
+
+  /** True when the backend did not accept this session. */
+  get unauthenticated(): boolean {
+    return this.status === 401;
+  }
+}
+
+/**
+ * What a 401 means to a learner.
+ *
+ * Almost always a session that expired or was signed out in another
+ * tab, and never something they can fix by retrying — so the message
+ * says what to do rather than inviting another attempt.
+ */
+export const SIGNED_OUT =
+  "Your session has ended. Sign in again to carry on.";
+
+/**
+ * The correlation id of the most recent request.
+ *
+ * The backend tags every request with one and returns it on
+ * X-Correlation-Id, which is how a demo can point at a line in the
+ * server log and say "that is this click". It identifies a request and
+ * nothing about the learner, so it is safe to show.
+ */
+let lastCorrelationId: string | null = null;
+
+export function correlationId(): string | null {
+  return lastCorrelationId;
+}
+
+function remember(response: Response): void {
+  const id = response.headers.get("X-Correlation-Id");
+  if (id) lastCorrelationId = id;
+}
+
+/**
+ * The headers a protected request needs.
+ *
+ * A missing token is not turned into an error here. The request goes
+ * without one and the backend answers 401, which is the same answer it
+ * gives an expired or forged token — one path, one behaviour, and no
+ * chance of the browser deciding on its own that a request would have
+ * been allowed.
+ */
+async function authorized(extra: Record<string, string> = {}) {
+  const token = await accessToken();
+  return token ? { ...extra, Authorization: `Bearer ${token}` } : extra;
 }
 
 async function post<TRequest, TResponse>(
@@ -40,7 +121,7 @@ async function post<TRequest, TResponse>(
   try {
     response = await fetch(`${BASE_URL}${path}`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: await authorized({ "Content-Type": "application/json" }),
       body: JSON.stringify(body),
     });
   } catch (cause) {
@@ -48,9 +129,12 @@ async function post<TRequest, TResponse>(
     console.error(`Mentor API unreachable at ${BASE_URL}${path}`, cause);
     throw new MentorApiError(
       "Mentor couldn't connect to the learning service. Check that it's running, then try again.",
+      null,
       String(cause),
     );
   }
+
+  remember(response);
 
   if (!response.ok) {
     // FastAPI puts the reason in `detail`; it is developer-facing and
@@ -58,7 +142,11 @@ async function post<TRequest, TResponse>(
     // rather than the screen.
     const detail = await response.text().catch(() => "");
     console.error(`Mentor API ${response.status} on ${path}`, detail);
-    throw new MentorApiError(failureMessage, detail);
+    throw new MentorApiError(
+      response.status === 401 ? SIGNED_OUT : failureMessage,
+      response.status,
+      detail,
+    );
   }
 
   try {
@@ -67,6 +155,7 @@ async function post<TRequest, TResponse>(
     console.error(`Mentor API sent an unreadable response for ${path}`, cause);
     throw new MentorApiError(
       "Mentor sent back something we couldn't read. Please try again.",
+      response.status,
       String(cause),
     );
   }
@@ -76,13 +165,11 @@ async function post<TRequest, TResponse>(
  * Start a learning session from the learner's own words.
  *
  * The prompt is sent exactly as typed. The frontend does not decide what
- * concept it is about — the Concept Analysis Agent does.
+ * concept it is about — the Concept Analysis Agent does — and it does
+ * not decide whose session this is either: that comes from the token.
  */
-export function startLearning(
-  learnerId: string,
-  prompt: string,
-): Promise<LearningSession> {
-  const request: LearnRequest = { learner_id: learnerId, prompt };
+export function startLearning(prompt: string): Promise<LearningSession> {
+  const request: LearnRequest = { prompt };
   return post<LearnRequest, LearningSession>(
     "/learn",
     request,
@@ -100,6 +187,10 @@ export function startLearning(
  * The session objects go back untouched, exactly as /learn returned them.
  * The assessment itself does not: the browser never received its answer
  * key, so the submission names it by handle and the server looks it up.
+ *
+ * Submitting the same handle twice is safe — the backend replays the
+ * first outcome rather than recording a second attempt — but that is a
+ * safety net for a retry the learner asked for, not licence to resend.
  */
 export function submitAssessment(
   request: RespondRequest,
@@ -112,23 +203,67 @@ export function submitAssessment(
 }
 
 /**
+ * Run the backend's deterministic structural checks over one lesson.
+ *
+ * A development and demonstration aid. It touches no learner state and
+ * returns named checks rather than a score, which is why the panel that
+ * shows it never adds one up.
+ */
+export function evaluateLesson(lesson: VisualLesson): Promise<LessonEvaluation> {
+  return post<VisualLesson, LessonEvaluation>(
+    "/evaluation/lesson",
+    lesson,
+    "The evaluation checks couldn't be run.",
+  );
+}
+
+/**
+ * What one poll of a video job found.
+ *
+ * Three answers, not two, because they call for three different
+ * behaviours. A job the server has never heard of will never appear, so
+ * waiting is pointless; a server that could not be reached may be back
+ * on the next tick, so one failure is not a reason to give up.
+ */
+export type VideoJobPoll =
+  | { kind: "job"; video: LessonVideo }
+  | { kind: "unknown" }
+  | { kind: "unreachable" };
+
+/**
  * Ask how a lesson's video is getting on.
  *
- * Asking is not requesting: this never causes a render, so polling it
- * is safe. It returns null rather than throwing when the job is unknown
- * — usually a server restart — so the caller can stop waiting instead of
- * showing an error for something the learner cannot act on.
+ * Asking is not requesting: this endpoint never starts a render, so
+ * polling it cannot create work or duplicate a job.
  */
-export async function fetchVideoJob(
-  jobId: string,
-): Promise<LessonVideo | null> {
+export async function fetchVideoJob(jobId: string): Promise<VideoJobPoll> {
+  let response: Response;
+
   try {
-    const response = await fetch(`${BASE_URL}/video-jobs/${encodeURIComponent(jobId)}`);
-    if (!response.ok) return null;
-    return (await response.json()) as LessonVideo;
+    response = await fetch(
+      `${BASE_URL}/video-jobs/${encodeURIComponent(jobId)}`,
+      { headers: await authorized() },
+    );
   } catch (cause) {
     console.error(`Mentor API unreachable while polling job ${jobId}`, cause);
-    return null;
+    return { kind: "unreachable" };
+  }
+
+  remember(response);
+
+  // 404 is the server saying it has no such job — usually a restart, or
+  // a job belonging to somebody else, which is deliberately the same
+  // answer.
+  if (response.status === 404) return { kind: "unknown" };
+  // A signed-out session will not recover by polling harder.
+  if (response.status === 401) return { kind: "unknown" };
+  if (!response.ok) return { kind: "unreachable" };
+
+  try {
+    return { kind: "job", video: (await response.json()) as LessonVideo };
+  } catch (cause) {
+    console.error(`Unreadable job response for ${jobId}`, cause);
+    return { kind: "unreachable" };
   }
 }
 
@@ -143,5 +278,3 @@ export async function fetchVideoJob(
 export function videoSrc(videoUrl: string): string {
   return videoUrl.startsWith("http") ? videoUrl : `${BASE_URL}${videoUrl}`;
 }
-
-export const apiBaseUrl = BASE_URL;

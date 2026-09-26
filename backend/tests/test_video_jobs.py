@@ -102,7 +102,15 @@ def with_fake_build(fake):
 
 
 def client():
-    return TestClient(main.app)
+    """Signed in, because /video-jobs is scoped to whoever is asking.
+
+    These tests are about job state, not about authentication. The user
+    is fixed so the route's ownership check sees the same learner that
+    submitted the job.
+    """
+    from authenticated import sign_in
+
+    return sign_in()
 
 
 def rejects(call, exception, fragment):
@@ -344,6 +352,18 @@ def test_an_unknown_job_is_a_404():
     assert client().get("/video-jobs/no-such-job").status_code == 404
 
 
+def test_polling_a_job_requires_authentication():
+    """The status of somebody's render is not public information."""
+    from authenticated import sign_out
+
+    sign_out()
+    try:
+        assert TestClient(main.app).get(
+            "/video-jobs/anything").status_code == 401
+    finally:
+        client()
+
+
 def test_the_status_endpoint_leaks_nothing():
     directory = temp_storage()
     original = with_fake_build(FakeBuild(fail=True))
@@ -487,9 +507,11 @@ def test_the_job_layer_never_calls_gemini():
 
 
 def test_a_background_render_trips_no_gemini_guard():
-    from no_gemini import install
+    from no_database import install as close_database
+    from no_gemini import install as close_gemini
 
-    install()
+    close_gemini()
+    close_database()
     directory = temp_storage()
     original = with_fake_build(FakeBuild())
     runner = video_jobs.use_jobs(VideoJobs())

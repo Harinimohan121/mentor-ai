@@ -1556,6 +1556,345 @@ section + section {
   }
 }
 
+/* ---------- why Mentor adapted ---------- */
+
+.adapt-why {
+  margin: 10px 0 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.adapt-why-row {
+  display: grid;
+  grid-template-columns: 210px 1fr;
+  gap: 4px 16px;
+  font-size: 0.88rem;
+}
+
+.adapt-why-row dt {
+  color: var(--text-faint);
+  font-size: 0.72rem;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  padding-top: 3px;
+}
+
+.adapt-why-row dd {
+  margin: 0;
+  color: var(--text-muted);
+}
+
+.adapt-cta {
+  margin-top: 8px;
+}
+
+/* ---------- learning journey ---------- */
+
+.journey {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.journey-step {
+  position: relative;
+  display: flex;
+  align-items: baseline;
+  gap: 16px;
+  padding: 12px 16px 12px 20px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-bottom: none;
+}
+
+.journey-step:first-child {
+  border-radius: var(--radius) var(--radius) 0 0;
+}
+
+.journey-step:last-child {
+  border-bottom: 1px solid var(--border);
+  border-radius: 0 0 var(--radius) var(--radius);
+}
+
+/* The thread down the left is what makes this read as a sequence
+   rather than a table. Decorative only: every step is also labelled. */
+.journey-step::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: var(--border-strong);
+}
+
+.journey-step[data-tone="ok"]::before {
+  background: var(--ok);
+}
+
+.journey-step[data-tone="warn"]::before {
+  background: var(--warn);
+}
+
+.journey-step[data-tone="bad"]::before {
+  background: var(--danger);
+}
+
+.journey-label {
+  flex: none;
+  width: 150px;
+  font-size: 0.7rem;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-faint);
+}
+
+.journey-value {
+  color: var(--text);
+  font-size: 0.95rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.journey-step[data-tone="ok"] .journey-value {
+  color: var(--ok);
+}
+
+.journey-step[data-tone="warn"] .journey-value {
+  color: var(--warn);
+}
+
+.journey-step[data-tone="bad"] .journey-value {
+  color: var(--danger);
+}
+
+/* ---------- what happened next ---------- */
+
+.next-done,
+.next-unavailable {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  align-items: flex-start;
+}
+
+.next-unavailable {
+  border-color: var(--warn);
+  background: var(--warn-dim);
+}
+
+.next-done-title,
+.next-unavailable-title {
+  font-size: 1rem;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.next-actions,
+.video-fallback-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 14px;
+  margin-top: 4px;
+}
+
+/* ---------- developer details ---------- */
+
+.dev {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+
+.dev-summary {
+  cursor: pointer;
+  padding: 12px 16px;
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--text-muted);
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  flex-wrap: wrap;
+  border-radius: var(--radius);
+}
+
+.dev-summary:hover {
+  color: var(--text);
+}
+
+.dev-summary-hint {
+  font-weight: 400;
+  font-size: 0.75rem;
+  color: var(--text-faint);
+}
+
+.dev-body {
+  border-top: 1px solid var(--border);
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
+}
+
+.dev-group {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.dev-title,
+.dev-label {
+  font-size: 0.7rem;
+  font-weight: 600;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--text-faint);
+}
+
+.dev-grid {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.dev-row {
+  display: grid;
+  grid-template-columns: 210px 1fr;
+  gap: 4px 16px;
+  font-size: 0.82rem;
+}
+
+.dev-row dt {
+  color: var(--text-faint);
+  font-family: var(--mono);
+  font-size: 0.78rem;
+}
+
+.dev-row dd {
+  margin: 0;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.dev-row dd[data-mono="true"] {
+  font-family: var(--mono);
+  font-size: 0.78rem;
+  color: var(--text-muted);
+}
+
+/* ---------- lesson evaluation ---------- */
+
+.evaluation {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+}
+
+.evaluation-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.btn-small {
+  padding: 6px 12px;
+  font-size: 0.8rem;
+}
+
+.evaluation-error {
+  font-size: 0.85rem;
+  color: var(--danger);
+}
+
+.evaluation-report {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+/* A sentence of counts, not a score. The backend produces no number
+   and this must not invent one. */
+.evaluation-summary {
+  font-size: 0.85rem;
+  color: var(--text-muted);
+}
+
+.evaluation-summary[data-passed="false"] {
+  color: var(--danger);
+}
+
+.check-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.check {
+  display: grid;
+  grid-template-columns: 52px 200px 1fr;
+  gap: 10px;
+  align-items: baseline;
+  font-size: 0.8rem;
+}
+
+.check-severity {
+  font-size: 0.65rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  text-align: center;
+  padding: 2px 0;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  color: var(--text-muted);
+}
+
+.check[data-severity="pass"] .check-severity {
+  border-color: var(--ok);
+  background: var(--ok-dim);
+  color: var(--ok);
+}
+
+.check[data-severity="warn"] .check-severity {
+  border-color: var(--warn);
+  background: var(--warn-dim);
+  color: var(--warn);
+}
+
+.check[data-severity="fail"] .check-severity {
+  border-color: var(--danger);
+  background: var(--danger-dim);
+  color: var(--danger);
+}
+
+.check-name {
+  font-family: var(--mono);
+  font-size: 0.78rem;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.check-detail {
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
 /* ---------- responsive ---------- */
 
 @media (max-width: 640px) {
@@ -1587,10 +1926,21 @@ section + section {
   .stage {
     padding: 22px 12px;
   }
-  .visual-nav {
-    flex-wrap: wrap;
+  .adapt-why-row,
+  .dev-row {
+    grid-template-columns: 1fr;
   }
-  .score {
-    font-size: 2.1rem;
+  .journey-step {
+    flex-direction: column;
+    gap: 2px;
+  }
+  .journey-label {
+    width: auto;
+  }
+  .check {
+    grid-template-columns: 52px 1fr;
+  }
+  .check-detail {
+    grid-column: 2;
   }
 }

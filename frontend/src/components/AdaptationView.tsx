@@ -1,14 +1,20 @@
-import type { AdaptationAction, AdaptationDecision } from "../api/types";
+import type { AdaptationAction, AdaptationOutcome } from "../api/types";
+import { adaptationNotes } from "../lib/nextLesson";
 
 /**
- * Says what Mentor decided to do next, in the learner's language.
+ * Says what Mentor decided to do next, and on what evidence.
  *
  * Only the wording is chosen here. The action itself comes from the
  * Adaptation Agent and is never overridden, re-derived or second-guessed
- * by the browser. `target_misconception` and `reason` are internal
- * reasoning and stay out of the interface — telling a learner "you hold
- * misconception X" is both presumptuous and unnecessary, since the next
- * explanation already addresses it.
+ * by the browser, and every line under "Why Mentor adapted this lesson"
+ * is built from a field the response actually carried.
+ *
+ * Two things stay out of this view on purpose. `decision.reason` is the
+ * agent's internal justification, and `trace.targeted_misconception` is
+ * marked INTERNAL by the backend — telling a learner "you hold
+ * misconception X" is presumptuous and unnecessary when the next lesson
+ * is already built to address it. Both are in the collapsed developer
+ * panel, where they belong.
  */
 
 const PHRASING: Record<AdaptationAction, string> = {
@@ -28,20 +34,39 @@ const CONTINUE_LABEL: Record<AdaptationAction, string> = {
 };
 
 interface Props {
-  decision: AdaptationDecision;
+  outcome: AdaptationOutcome;
   /** Omitted once the next explanation is already on screen. */
   onContinue?: () => void;
 }
 
-export function AdaptationView({ decision, onContinue }: Props) {
+export function AdaptationView({ outcome, onContinue }: Props) {
+  const action = outcome.decision.action;
+  const notes = adaptationNotes(outcome);
+
   return (
     <section className="appear">
       <p className="eyebrow">Mentor's next step</p>
       <div className="adapt">
-        <p className="adapt-line">{PHRASING[decision.action]}</p>
+        <p className="adapt-line">{PHRASING[action]}</p>
+
+        {notes.length > 0 && (
+          <dl className="adapt-why">
+            {notes.map((note) => (
+              <div key={note.label} className="adapt-why-row">
+                <dt>{note.label}</dt>
+                <dd>{note.text}</dd>
+              </div>
+            ))}
+          </dl>
+        )}
+
         {onContinue && (
-          <button type="button" className="btn btn-primary" onClick={onContinue}>
-            {CONTINUE_LABEL[decision.action]}
+          <button
+            type="button"
+            className="btn btn-primary adapt-cta"
+            onClick={onContinue}
+          >
+            {CONTINUE_LABEL[action]}
           </button>
         )}
       </div>

@@ -1,4 +1,5 @@
 import type { LearnerAssessment, OptionId } from "../api/types";
+import { answeredCount } from "../lib/submission";
 
 /**
  * The whole question set, answered and submitted together.
@@ -31,7 +32,7 @@ export function AssessmentView({
 }: Props) {
   const questions = assessment.questions;
   const total = questions.length;
-  const answered = questions.filter((q) => answers[q.number]).length;
+  const answered = answeredCount(assessment, answers);
   const complete = answered === total;
 
   if (total === 0) {

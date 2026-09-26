@@ -124,7 +124,9 @@ def _add_narration(
         return silent, False
 
 
-def request_lesson_video(lesson: VisualLesson) -> LessonVideo:
+def request_lesson_video(
+    lesson: VisualLesson, learner_id: str | None = None
+) -> LessonVideo:
     """Ask for this lesson's video. What the orchestrator calls.
 
     Named for the request rather than the work, which is what let this
@@ -132,13 +134,19 @@ def request_lesson_video(lesson: VisualLesson) -> LessonVideo:
     once with a queued job; the browser polls /video-jobs/{job_id} and
     the learner reads the explanation in the meantime.
 
+    `learner_id` says who this job belongs to, so the job's state can be
+    recorded against them and nobody else can poll it. It is optional
+    because a job id is a digest of the lesson and the render itself is
+    learner-independent: rendering works perfectly well with nobody
+    attached, which is how the tests exercise it.
+
     Imported here rather than at module scope because the job runner
     calls back into build_lesson_video above, and a top-level import
     would be circular.
     """
     from app.services.video_jobs import jobs
 
-    return jobs.submit(lesson)
+    return jobs.submit(lesson, learner_id=learner_id)
 
 
 def _discard(directory: Path) -> None:

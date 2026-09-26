@@ -180,7 +180,7 @@ def install_stubs(plan_fails=False, lesson_fails=False):
             raise RuntimeError("visual generation exploded")
         return lesson(title=f"lesson for {adaptation_action}")
 
-    def _video(built):
+    def _video(built, learner_id=None):
         captured["video_calls"] = captured.get("video_calls", 0) + 1
         return LessonVideo(job_id=video_id_for(built), status="ready",
                            video_url=f"/videos/{video_id_for(built)}.mp4")
@@ -345,16 +345,20 @@ def test_two_different_sittings_are_two_attempts():
 
 
 def test_another_learners_handle_is_still_refused():
-    """The existing ownership check is not weakened by the replay path."""
+    """The ownership check is not weakened by the replay path.
+
+    The replay shortcut returns None for a handle that is not this
+    learner's, so the request falls through to the ownership check
+    rather than round it — and the refusal says nothing about whether
+    the handle exists, because identity is now a security boundary
+    rather than a wiring check.
+    """
     from app.services.assessment_store import UnknownAssessment
 
     install_stubs()
     session = start()
-    # The replay shortcut returns None for a handle that is not this
-    # learner's, so the request falls through to the ownership check
-    # rather than round it.
     rejects(lambda: submit(session, learner_id="L999"),
-            UnknownAssessment, "another learner or concept")
+            UnknownAssessment, "no longer available")
 
 
 # --------------------------------------------------------------------------
@@ -742,9 +746,11 @@ def test_no_renderer_module_knows_anything_about_learners():
 
 
 if __name__ == "__main__":
-    from no_gemini import install
+    from no_database import install as close_database
+    from no_gemini import install as close_gemini
 
-    install()
+    close_gemini()
+    close_database()
 
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     failures = 0

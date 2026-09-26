@@ -148,7 +148,7 @@ def install_stubs(video=None, fail_video=False):
     assessment_store.reset()
     reset()
 
-    def _video(built):
+    def _video(built, learner_id=None):
         captured["video_calls"] = captured.get("video_calls", 0) + 1
         captured.setdefault("video_lessons", []).append(built)
         if fail_video:
@@ -546,9 +546,11 @@ def test_a_renderer_failure_becomes_a_failed_video_not_an_exception():
 
 def test_rendering_never_calls_gemini():
     """The guard is installed; a render must not trip it."""
-    from no_gemini import install
+    from no_database import install as close_database
+    from no_gemini import install as close_gemini
 
-    install()
+    close_gemini()
+    close_database()
     directory = temp_storage()
     try:
         video = lesson_video.build_lesson_video(
