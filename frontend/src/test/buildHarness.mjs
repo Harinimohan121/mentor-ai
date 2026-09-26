@@ -29,8 +29,9 @@ export function harness() {
     const bundle = await rolldown({
       input: resolve(here, "harness.tsx"),
       platform: "node",
+      // JSX needs no option: rolldown transforms it by default, which
+      // is how the application itself is built.
       external: [/^react/, /^node:/],
-      jsx: "automatic",
     });
     const { output } = await bundle.generate({ format: "esm" });
     await mkdir(dirname(out), { recursive: true });

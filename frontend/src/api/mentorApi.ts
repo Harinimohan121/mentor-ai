@@ -18,7 +18,9 @@
  * failing with a 401 nobody can explain.
  */
 
-import { accessToken } from "../lib/supabase";
+// Explicit extension: this module is also loaded directly by Node's
+// test runner, which does not guess one. Vite resolves it unchanged.
+import { accessToken } from "../lib/supabase.ts";
 import type {
   AdaptationOutcome,
   LearningSession,
@@ -98,6 +100,26 @@ function remember(response: Response): void {
 }
 
 /**
+ * Where the access token comes from.
+ *
+ * A seam, matching the ones the backend uses for its job runner,
+ * storage and voice: production installs the real source once, a test
+ * installs a fake, and nothing in between knows which is in place. It
+ * exists because the alternative — asserting on a header by driving a
+ * real auth client — would make a test about this module into a test
+ * about Supabase.
+ */
+type TokenSource = () => Promise<string | null>;
+
+let tokenSource: TokenSource = accessToken;
+
+export function useTokenSource(replacement: TokenSource): TokenSource {
+  const previous = tokenSource;
+  tokenSource = replacement;
+  return previous;
+}
+
+/**
  * The headers a protected request needs.
  *
  * A missing token is not turned into an error here. The request goes
@@ -105,9 +127,14 @@ function remember(response: Response): void {
  * gives an expired or forged token — one path, one behaviour, and no
  * chance of the browser deciding on its own that a request would have
  * been allowed.
+ *
+ * Note what is absent: no learner id, no user id, no email. The only
+ * thing identifying the caller is a signature the backend can verify.
  */
-async function authorized(extra: Record<string, string> = {}) {
-  const token = await accessToken();
+export async function authorized(
+  extra: Record<string, string> = {},
+): Promise<Record<string, string>> {
+  const token = await tokenSource();
   return token ? { ...extra, Authorization: `Bearer ${token}` } : extra;
 }
 

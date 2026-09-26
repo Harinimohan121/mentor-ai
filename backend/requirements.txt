@@ -33,3 +33,19 @@ truststore==0.10.4
 typing-inspection==0.4.4
 typing_extensions==4.16.0
 uvicorn==0.52.4
+
+# Persistence. SQLAlchemy 2.x with psycopg 3 — psycopg2 is deliberately
+# absent, and app/config.py rewrites a bare postgresql:// URL to name
+# this driver rather than letting SQLAlchemy discover one. Alembic owns
+# the schema; Base.metadata.create_all is never the migration mechanism.
+SQLAlchemy>=2.0,<3
+psycopg[binary]>=3.2
+alembic>=1.13
+
+# Authentication. Mentor issues no tokens and stores no passwords —
+# Supabase Auth does both — so this verifies the ones it is given.
+# PyJWT checks the signature; cryptography is what lets it check an
+# ES256/RS256 one against the project's published public keys, which is
+# why no service-role credential is needed anywhere in this project.
+PyJWT>=2.9
+cryptography>=42

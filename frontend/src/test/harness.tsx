@@ -20,8 +20,10 @@ import type { ReactElement } from "react";
 
 import type { AdaptationOutcome, ConceptAnalysis, LessonVideo } from "../api/types";
 import { AdaptationView } from "../components/AdaptationView";
+import { AppShell } from "../components/AppShell";
 import { AssessmentResultView } from "../components/AssessmentResultView";
 import { AssessmentView } from "../components/AssessmentView";
+import { AuthScreen, AuthUnconfigured } from "../components/AuthScreen";
 import { ConceptExplanationView } from "../components/ConceptExplanationView";
 import { LearningJourney } from "../components/LearningJourney";
 import { LearningPlanView } from "../components/LearningPlanView";
@@ -104,5 +106,24 @@ export function renderVideo(
 ): string {
   return html(
     <VideoLessonView state={videoState(video, stalled)} onUseInteractive={() => {}} />,
+  );
+}
+
+export function renderAuthScreen(): string {
+  return html(<AuthScreen />);
+}
+
+export function renderAuthUnconfigured(): string {
+  return html(<AuthUnconfigured />);
+}
+
+export function renderShell(
+  account: string | null,
+  withSignOut: boolean,
+): string {
+  return html(
+    <AppShell account={account} onSignOut={withSignOut ? () => {} : undefined}>
+      <p>the learning interface</p>
+    </AppShell>,
   );
 }

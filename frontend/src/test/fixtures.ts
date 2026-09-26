@@ -12,6 +12,8 @@
  * works for whatever the Concept Analysis Agent came back with.
  */
 
+import type { Session } from "@supabase/supabase-js";
+
 import type {
   AdaptationOutcome,
   AdaptationTrace,
@@ -186,4 +188,30 @@ export function makeOutcome(
     trace: makeTrace(),
     ...over,
   };
+}
+
+/**
+ * A Supabase auth session, in the shape the client hands one back.
+ *
+ * Only the fields the app actually reads are filled in; the cast is
+ * what keeps the test from having to invent a plausible JWT, a refresh
+ * token and an expiry it never looks at.
+ */
+export function authSession(
+  over: { id?: string; email?: string } = {},
+): Session {
+  return {
+    access_token: "a-token-this-test-never-verifies",
+    refresh_token: "a-refresh-token",
+    expires_in: 3600,
+    token_type: "bearer",
+    user: {
+      id: over.id ?? "00000000-0000-4000-8000-000000000001",
+      email: over.email ?? "learner@example.test",
+      aud: "authenticated",
+      app_metadata: {},
+      user_metadata: {},
+      created_at: "2026-01-01T00:00:00Z",
+    },
+  } as Session;
 }

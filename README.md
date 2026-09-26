@@ -32,10 +32,38 @@ resumes rather than restarts, and a new concept is pitched using what was
 learned about *how* this person learns, without carrying over what they knew
 about an unrelated topic.
 
+Each learner signs in, and what Mentor learns about them is kept. Progress is
+stored per user and per concept, so coming back to a concept resumes it and a
+new concept starts clean. A completed assessment is recorded once and stays
+recorded once, whatever the browser, the network or the server does afterwards.
+
 The thresholds and rules behind those decisions are **heuristic decision rules
 used to adapt the learner experience**. They are not validated educational
 measurements, and nothing here has been shown to improve learning outcomes —
 that would need a controlled study, which this project has not run.
+**Adding authentication and a database changes where the evidence is kept. It
+says nothing about whether the teaching works.**
+
+## The stack
+
+| | |
+|---|---|
+| **Authentication** | Supabase Auth |
+| **Database** | Supabase PostgreSQL |
+| **ORM** | SQLAlchemy 2.x |
+| **Driver** | psycopg 3 |
+| **Migrations** | Alembic |
+| **API** | FastAPI, verifying Supabase JWTs locally |
+| **Model** | Gemini, behind one client module |
+| **Frontend** | React + Vite, `@supabase/supabase-js` |
+
+Mentor issues no tokens and stores no passwords. Signup, login, sessions and
+credentials all belong to Supabase Auth; this project's half of the contract
+is to decide whether to believe a token it is handed. It does that locally,
+against the project's published public keys — so there is no per-request call
+to Supabase, and **no service-role key anywhere in the project**. Nothing in
+Mentor needs the ability to act as another user, so the credential that would
+allow it is never configured and never read.
 
 ## Running it
 
@@ -68,6 +96,44 @@ A key comes from [Google AI Studio](https://aistudio.google.com/apikey). Check
 the free-tier request limit for whichever model you pick — one lesson costs
 about five model calls, and submitting an assessment costs two or three more.
 
+### Supabase — once, before either of the above
+
+1. Create a project at [supabase.com](https://supabase.com).
+2. **Authentication → Sign In / Providers → Email**: leave Email enabled. For
+   development, turning *Confirm email* off makes signup return a session
+   immediately; leaving it on is also supported and the sign-up screen shows
+   a "check your email" state rather than pretending the login worked.
+3. **Project Settings → API**: copy the Project URL and the publishable
+   (anon) key.
+4. **Project Settings → Database → Connection string → Session pooler**: copy
+   that URL.
+5. Put all three in `backend/.env` (see `backend/.env.example`):
+   `DATABASE_URL`, `SUPABASE_URL`, `SUPABASE_ANON_KEY`.
+6. Put the two public ones in `frontend/.env.local` (see
+   `frontend/.env.example`): `VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY`.
+   **The database URL never goes here** — Vite inlines every `VITE_` variable
+   into the bundle it serves to the browser.
+7. Use the **same project** in both files. Different projects means the
+   frontend gets tokens one project signed and the backend checks them against
+   another project's keys, and every request is a 401.
+8. Create the schema:
+
+```bash
+cd backend
+.venv/Scripts/python -m pip install -r requirements.txt
+.venv/Scripts/alembic upgrade head
+```
+
+The migration is create-only: it adds eight tables to the `public` schema and
+touches nothing that was already there, in particular nothing under `auth`,
+which is Supabase's. To read the SQL before running it:
+`.venv/Scripts/alembic upgrade head --sql`.
+
+Then start the backend, start the frontend, create an account, sign in, and
+ask Mentor something. Running with no `DATABASE_URL` is still supported — the
+learner model falls back to memory and behaves exactly as it did before this
+phase — and the backend logs a warning saying so.
+
 ### Frontend — React + Vite, port 5173
 
 ```bash
@@ -99,10 +165,28 @@ cd backend
 .venv/Scripts/python tests/test_evaluation.py
 ```
 
-562 tests, none of which call Gemini. The agents are stubbed, and
+590 tests, none of which call Gemini **and none of which touch a database**. The agents are stubbed, and
 `tests/no_gemini.py` replaces the one function every route to the API passes
 through, so a test that reaches for the live model fails with *Real Gemini
 calls are forbidden during tests* rather than spending quota.
+
+`tests/no_database.py` is the same idea for persistence, and exists for the
+same reason: a `.env` on a developer's machine has a live Supabase URL in it,
+and without the guard `python tests/test_video_jobs.py` would quietly write to
+a real project. Emptying `settings.database_url` closes every route at once —
+`is_configured()` reads it on every call, `session_scope()` becomes a no-op
+without it, and both stores stay in memory.
+
+The database is exercised by one file, which opts in explicitly and skips
+cleanly when `DATABASE_URL` is unset:
+
+```bash
+.venv/Scripts/python tests/test_persistence.py   # 26 tests, real PostgreSQL
+```
+
+Those are the only tests that need a connection, and every learner they create
+is a fresh UUID they delete afterwards. Nothing in the suite truncates a table
+or resets a schema.
 
 ```bash
 cd frontend
@@ -123,11 +207,14 @@ playback are covered by the pure tests rather than claimed here.
 ```
 backend/
   main.py                    HTTP layer: routes and request/response models
+  alembic/                   migrations; the schema's only source of truth
   app/
     agents/                  one file per agent, none of which know each other
+    auth/                    who is asking — JWT verification, and nothing else
+    db/                      where state lives — ORM tables and repositories
     models/                  the contracts agents pass between them
     orchestration/           the only place agents are sequenced
-    services/                Gemini client, learner model, pending assessments,
+    services/                Gemini client, learner model, assessment store,
                              and the video renderer
   tests/
 frontend/
@@ -149,9 +236,10 @@ client is given an opaque handle to it, so marking is something only the
 backend can do. That memory is not a database — restart the server and any
 unanswered assessment is gone, along with every learner profile.
 
-What the browser does own is presentation and continuity. It keeps the
-learner id in `localStorage`, so a refresh is the same person and the
-backend's profile keeps building rather than silently starting over. It
+What the browser does own is presentation. Continuity is no longer its job:
+the anonymous `localStorage` learner id is gone, and a refresh is the same
+person because Supabase restores the session, not because the browser
+remembered a UUID it made up. It
 renders a **Learning Journey** — concept, attempt, understanding, decision,
 what came of it — generated entirely from the response, and a collapsed
 **Details** panel carrying the identifiers, the adaptation trace and the
@@ -160,6 +248,106 @@ decorative. Two values the backend marks INTERNAL, the targeted
 misconception and the open misconceptions, appear only there: telling a
 learner "you hold misconception X" is presumptuous when the next lesson is
 already built to address it.
+
+## Authentication
+
+```
+learner
+   ↓  Supabase Auth              signup, login, session, password
+   ↓  access token (ES256)
+   ↓  Authorization: Bearer …
+   ↓  FastAPI                    verified locally against the project's JWKS
+   ↓  authenticated user id
+   ↓  PostgreSQL                 every query scoped to that id
+```
+
+**The browser no longer says who it is.** It used to: a learner id was
+generated in the browser, kept in `localStorage` and sent in the request body,
+which meant the caller chose whose progress a request read and wrote. That
+field is gone from `LearnRequest` and `RespondRequest` — not ignored, absent —
+and the learner identity is the Supabase user id taken from the verified
+token. There is no second identifier and no mapping table, because a second
+identifier is a second thing that can disagree.
+
+Every protected query is scoped to that id. An assessment handle is looked up
+against the authenticated user, and naming somebody else's gets the same
+refusal as naming one that never existed — telling the two apart would turn
+the error into an oracle.
+
+Which routes are public is asserted from the route table in `test_auth.py`,
+so a new route cannot quietly become one:
+
+```
+public      GET  /                     a health check should not need a credential
+            GET  /videos/{filename}    see below
+protected   everything else
+```
+
+`/videos` is the deliberate exception. A `<video>` element cannot send an
+`Authorization` header, so protecting it would mean pulling whole files through
+JavaScript into blob URLs — which breaks range requests, and therefore seeking.
+What stands in its place is that a video id is a digest of the lesson it
+renders: the name is unguessable, the same lesson produces the same file for
+everyone, and the file holds no learner data. This is a documented trade-off,
+not an oversight.
+
+## Persistence
+
+Eight tables. Three of their constraints are load-bearing rather than tidy:
+
+| Table | Holds |
+|---|---|
+| `learners` | one row per Supabase user; the primary key **is** the auth user id |
+| `concept_progress` | mastery and attempts, `unique(user_id, concept_id)` |
+| `misconceptions` | the full lifecycle — active, resolved, which attempt checked it |
+| `explanation_strategies` | styles already tried, per learner per concept |
+| `learning_history` | one append-only row per evaluated attempt |
+| `assessments` | the generated question set, answer key included, server-side |
+| `assessment_submissions` | one row per sitting — **the idempotency record** |
+| `video_jobs` | job metadata, `unique(job_id, user_id)` |
+
+`unique(user_id, concept_id)` is why returning to Binary Search updates the
+record that exists instead of forking a second one, and why Heaps gets its own
+row untouched by it.
+
+**The rules did not move.** The mastery blend, the misconception lifecycle and
+the level stepping are still plain arithmetic over Pydantic models in
+`services/learner_model.py`, and still testable without a database. What
+changed is a store behind them — in-memory or PostgreSQL, installed once at
+startup — so a rule about mastery can still be checked with no connection
+string in sight.
+
+### One transaction, and where it is
+
+```
+mark and judge          two Gemini calls, NO transaction open
+        ↓
+commit                  learner update + submission record, ONE transaction
+        ↓
+build the next lesson    Gemini and a render, NO transaction open
+        ↓
+attach the response      a second, short transaction
+```
+
+A model taking twenty seconds must not hold a database connection while it
+does, so the transaction is as narrow as the fact it records. The learner
+update and the record saying the sitting was answered are written together
+because they are one fact: committing either without the other is what
+"attempts counted twice" and "mastery moved with nothing to show for it" both
+look like.
+
+A failure after the commit is not a lost submission. The record carries the
+marked evidence, so replaying it returns a real result with
+`next_lesson.status = "unavailable"` — which is exactly what that status was
+built to mean.
+
+### Answered once, and still once after a restart
+
+The primary key on `assessment_submissions.assessment_id` is the claim, made
+inside the committing transaction. Two simultaneous submissions cannot both
+win: the loser's insert is refused, its learner update is rolled back with it,
+and it replays the winner's outcome. A restart between the two does not reopen
+the question, because the claim is a row rather than a dictionary entry.
 
 ## Rendering a lesson to video
 
@@ -330,6 +518,16 @@ POST /learn            → lesson + { job_id, status: "queued" }
 GET  /video-jobs/{id}  → queued → rendering → ready | failed
 GET  /videos/{id}.mp4  → the finished file
 ```
+
+**PostgreSQL persists job metadata; it does not make a running Python
+process survive anything.** The encode runs in this process's thread pool, and
+a restart kills it exactly as it always did — storing a row that says
+"rendering" does not keep a thread alive. So jobs left `queued` or `rendering`
+at startup are marked `failed`, which is both true and a transition the state
+machine already allows, and the learner is told their video did not arrive
+rather than watching a status that can never change again. Finished MP4 files
+need no reconciling: a file on disk outlives the process that wrote it, and
+the job runner already prefers one that exists.
 
 A job is identified by a digest of the lesson it renders, so asking twice
 is the same job — polling, retrying or reloading cannot start a second

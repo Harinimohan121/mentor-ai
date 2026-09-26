@@ -1895,9 +1895,74 @@ section + section {
   overflow-wrap: anywhere;
 }
 
+/* ---------- signing in ---------- */
+
+.auth {
+  max-width: 420px;
+  margin: 10vh auto 0;
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
+}
+
+.auth-head {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.auth-head p {
+  color: var(--text-muted);
+  font-size: 0.92rem;
+}
+
+.auth-head code {
+  font-family: var(--mono);
+  font-size: 0.82rem;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 1px 5px;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+/* The identity fields are full width; the old learner-id input was a
+   short monospace box, and an email is neither. */
+.input-wide {
+  max-width: none;
+  font-family: var(--sans);
+  font-size: 0.95rem;
+}
+
+.auth .btn-primary {
+  align-self: stretch;
+}
+
+.auth-switch {
+  font-size: 0.88rem;
+  color: var(--text-muted);
+  text-align: center;
+}
+
+.account-email {
+  font-size: 0.78rem;
+  color: var(--text-muted);
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* ---------- responsive ---------- */
 
 @media (max-width: 640px) {
+  .auth {
+    margin-top: 4vh;
+  }
+  .account-email {
+    max-width: 130px;
+  }
   .main {
     padding: 28px 16px 72px;
   }
