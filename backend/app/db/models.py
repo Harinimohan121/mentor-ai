@@ -29,6 +29,7 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    ForeignKeyConstraint,
     Index,
     Integer,
     String,
@@ -301,6 +302,14 @@ class AssessmentRow(Base):
         CheckConstraint(
             "status in ('issued','answered')", name="ck_assessment_status"
         ),
+        # Redundant on its own — assessment_id is already the primary key
+        # — and there so a submission can point at the PAIR. That is what
+        # makes "a sitting belongs to the learner the assessment was
+        # issued to" a fact the database enforces rather than an ordering
+        # the orchestrator happens to use.
+        UniqueConstraint(
+            "assessment_id", "user_id", name="uq_assessment_user"
+        ),
         Index("ix_assessments_user", "user_id"),
     )
 
@@ -332,10 +341,7 @@ class AssessmentSubmissionRow(Base):
 
     __tablename__ = "assessment_submissions"
 
-    assessment_id: Mapped[str] = mapped_column(
-        ForeignKey("assessments.assessment_id", ondelete="CASCADE"),
-        primary_key=True,
-    )
+    assessment_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     user_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), nullable=False
     )
@@ -351,6 +357,18 @@ class AssessmentSubmissionRow(Base):
     )
 
     __table_args__ = (
+        # The pair, not just the handle. A submission may only name an
+        # assessment that was issued to the same user, so one learner
+        # cannot take the submission row belonging to another learner's
+        # sitting — which, since the handle is this table's primary key,
+        # would have locked its real owner out of their own assessment
+        # permanently.
+        ForeignKeyConstraint(
+            ["assessment_id", "user_id"],
+            ["assessments.assessment_id", "assessments.user_id"],
+            ondelete="CASCADE",
+            name="fk_submission_assessment_user",
+        ),
         Index("ix_submissions_user", "user_id"),
     )
 

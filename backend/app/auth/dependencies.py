@@ -58,23 +58,12 @@ def get_current_user(request: Request) -> AuthenticatedUser:
         raise _reject(str(exc)) from None
 
 
-def optional_user(request: Request) -> AuthenticatedUser | None:
-    """The user if there is a valid one, otherwise None.
-
-    For routes that are public but behave differently when they know who
-    is asking. Not a way to make a protected route lenient.
-    """
-    try:
-        return get_current_user(request)
-    except HTTPException:
-        return None
-
-
-# The annotation protected routes use, so the intent reads in the
-# signature: `user: CurrentUser` rather than a bare Depends.
+# The dependency object protected routes attach, so that reading main.py
+# shows which routes are protected and which are deliberately not.
+#
+# Deliberately the only thing exported besides get_current_user. An
+# `optional_user` that falls back to None was here and has been removed:
+# nothing used it, and a helper whose entire purpose is to turn a failed
+# authentication into a None is a helper somebody will eventually reach
+# for on a route that should have refused.
 CurrentUser = Depends(get_current_user)
-
-
-def current_user(user: AuthenticatedUser = CurrentUser) -> AuthenticatedUser:
-    """Alias kept for readability at call sites that prefer a function."""
-    return user

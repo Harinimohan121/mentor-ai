@@ -74,22 +74,10 @@ export function AuthScreen() {
 
   if (confirm?.kind === "confirm-email") {
     return (
-      <div className="auth appear">
-        <div className="auth-head">
-          <h1>Check your email</h1>
-          <p>
-            We've sent a confirmation link to <strong>{confirm.email}</strong>.
-            Open it, then come back and sign in.
-          </p>
-        </div>
-        <button
-          type="button"
-          className="btn btn-primary"
-          onClick={() => switchTo("sign-in")}
-        >
-          Back to sign in
-        </button>
-      </div>
+      <ConfirmEmailNotice
+        email={confirm.email}
+        onBack={() => switchTo("sign-in")}
+      />
     );
   }
 
@@ -176,6 +164,38 @@ export function AuthScreen() {
         )}
       </p>
     </form>
+  );
+}
+
+/**
+ * What a learner sees when signup worked but the account is not usable yet.
+ *
+ * Its own component so it can be rendered — and therefore tested — on
+ * its own. It is a real state, not an error: with Supabase's default
+ * settings signup succeeds and returns no session, and somebody shown
+ * nothing at that point is left looking at a form that appears to have
+ * done nothing at all.
+ */
+export function ConfirmEmailNotice({
+  email,
+  onBack,
+}: {
+  email: string;
+  onBack: () => void;
+}) {
+  return (
+    <div className="auth appear" role="status">
+      <div className="auth-head">
+        <h1>Check your email</h1>
+        <p>
+          We've sent a confirmation link to <strong>{email}</strong>. Open it,
+          then come back and sign in.
+        </p>
+      </div>
+      <button type="button" className="btn btn-primary" onClick={onBack}>
+        Back to sign in
+      </button>
+    </div>
   );
 }
 

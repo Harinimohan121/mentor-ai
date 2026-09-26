@@ -16,6 +16,7 @@ import { harness } from "./buildHarness.mjs";
 type Harness = {
   renderAuthScreen: () => string;
   renderAuthUnconfigured: () => string;
+  renderConfirmEmail: (email: string) => string;
   renderShell: (account: string | null, withSignOut: boolean) => string;
 };
 
@@ -77,6 +78,29 @@ test("no screen offers a learner id to type", () => {
   for (const markup of [view.renderAuthScreen(), view.renderAuthUnconfigured()]) {
     assert.ok(!/learner-id|Learner ID|learner_id/i.test(markup), markup.slice(0, 200));
   }
+});
+
+// ------------------------------------------------------------ signing up
+
+test("a signup awaiting confirmation is shown as a state, not a failure", () => {
+  // Supabase's default: signup succeeds and returns no session. A
+  // learner shown nothing here is left looking at a form that appears
+  // to have done nothing.
+  const markup = view.renderConfirmEmail("learner@example.test");
+
+  assert.match(markup, /Check your email/);
+  assert.match(markup, /learner@example\.test/);
+  assert.match(markup, /Back to sign in/);
+  // Announced, and not dressed up as an error.
+  assert.match(markup, /role="status"/);
+  assert.ok(!/role="alert"/.test(markup));
+  assert.ok(!/error/i.test(markup), "a successful signup read as a failure");
+});
+
+test("the confirmation notice repeats the address that was used", () => {
+  // So a typo is visible at the point where it can still be corrected.
+  const markup = view.renderConfirmEmail("typo@exmaple.test");
+  assert.match(markup, /typo@exmaple\.test/);
 });
 
 // -------------------------------------------------------------- signed in

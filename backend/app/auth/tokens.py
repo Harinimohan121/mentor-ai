@@ -24,11 +24,24 @@ code's business:
   symmetric  (HS256)          the legacy arrangement, verified with
                               SUPABASE_JWT_SECRET if one is configured.
 
-What is verified, and why each matters: the signature (the token was
-issued by this project), `exp` (it has not expired), `aud` (it is an
-access token for an authenticated user, not some other audience), and
-that `sub` is present and is a UUID (it names a user). A token missing
-any of those is refused rather than half-trusted.
+What is verified, and why each matters:
+
+  signature   the token was issued by this project, and by nothing else
+  alg         it is one of the algorithms this project actually uses. Read
+              from the header, so it is checked against a fixed list
+              rather than trusted — a token does not get to nominate how
+              it should be verified
+  iss         it came from THIS project's auth endpoint. The signature
+              already implies that, since the keys are the project's; this
+              is the cheap second answer to the same question, and it is
+              what stops a token minted by some other Supabase project
+              from ever being considered
+  aud         it is an access token for an authenticated user, not a
+              token issued for some other audience
+  exp         it has not expired
+  sub         it names a user, and that name is a UUID
+
+A token missing any of those is refused rather than half-trusted.
 """
 
 from __future__ import annotations
@@ -36,6 +49,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
+import time
 import urllib.error
 import urllib.request
 import uuid
@@ -52,6 +66,23 @@ logger = logging.getLogger(__name__)
 # only when a token arrives signed by a key id that is not cached — so
 # this is a startup-shaped cost, not a per-request one.
 _JWKS_TIMEOUT_SECONDS = 10
+
+# The shortest gap between two key-set fetches.
+#
+# Without it, "refetch when the kid is unknown" is a request amplifier:
+# a caller sending tokens with random kids would make this server hammer
+# Supabase's JWKS endpoint once per request, at no cost to themselves.
+# A rotation still takes effect within this window, which is far faster
+# than a rotation actually needs.
+_JWKS_MIN_REFETCH_SECONDS = 60
+
+# The algorithms this project's tokens are ever signed with.
+#
+# Supabase signs asymmetrically by default and symmetrically on legacy
+# projects; nothing else is expected, and anything else is refused. The
+# point is that the token names its own algorithm, so the name has to be
+# checked against a list the server chose rather than acted on.
+ALLOWED_ALGORITHMS = frozenset({"ES256", "RS256", "HS256"})
 
 
 class InvalidToken(Exception):
@@ -102,10 +133,12 @@ class _KeyCache:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._keys: PyJWKSet | None = None
+        self._fetched_at = 0.0
 
     def clear(self) -> None:
         with self._lock:
             self._keys = None
+            self._fetched_at = 0.0
 
     def key_for(self, kid: str | None):
         with self._lock:
@@ -113,7 +146,17 @@ class _KeyCache:
                 found = self._find(kid)
                 if found is not None:
                     return found
+                # An unknown kid means either a rotation or a caller
+                # making one up. Refetching answers the first; the
+                # interval is what stops the second from turning every
+                # request into an outbound fetch.
+                if time.monotonic() - self._fetched_at < _JWKS_MIN_REFETCH_SECONDS:
+                    raise InvalidToken(
+                        f"no published signing key matches kid {kid!r}"
+                    )
+
             self._keys = self._fetch()
+            self._fetched_at = time.monotonic()
             found = self._find(kid)
 
         if found is None:
@@ -159,16 +202,35 @@ def _claims(token: str) -> dict:
     except jwt.PyJWTError as exc:
         raise InvalidToken(f"unreadable token header: {exc}") from exc
 
+    # The token names its own algorithm, which is exactly why the name is
+    # checked against a list rather than used. 'none' is the famous case;
+    # it is refused here by not being on the list, along with everything
+    # else this project never signs with.
     algorithm = header.get("alg")
-    if not algorithm or algorithm == "none":
-        raise InvalidToken("token names no signing algorithm")
+    if algorithm not in ALLOWED_ALGORITHMS:
+        raise InvalidToken(f"unacceptable signing algorithm {algorithm!r}")
 
-    options = {"require": ["exp", "sub"], "verify_aud": True}
+    issuer = settings.supabase_jwt_issuer
+    if not issuer:
+        raise InvalidToken("SUPABASE_URL is not configured, so no issuer is known")
+
+    options = {
+        "require": ["exp", "iat", "iss", "aud", "sub"],
+        "verify_aud": True,
+        "verify_iss": True,
+        "verify_exp": True,
+        "verify_signature": True,
+    }
 
     if algorithm.startswith("HS"):
         # A project still signing symmetrically. Without the secret the
         # token cannot be checked, and an unverifiable token is refused
         # rather than decoded and believed.
+        #
+        # Note what this is not: the public key is never used as an HMAC
+        # secret. That substitution is the algorithm-confusion attack,
+        # and it is impossible here because the symmetric branch reads a
+        # different, separately configured value.
         if not settings.supabase_jwt_secret:
             raise InvalidToken(
                 "token is symmetrically signed but SUPABASE_JWT_SECRET is not set"
@@ -183,6 +245,7 @@ def _claims(token: str) -> dict:
             secret,
             algorithms=[algorithm],
             audience=settings.supabase_jwt_audience,
+            issuer=issuer,
             options=options,
         )
     except jwt.PyJWTError as exc:

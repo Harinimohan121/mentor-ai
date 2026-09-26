@@ -60,9 +60,16 @@ def install_keys() -> None:
     tokens.keys._fetch = lambda: jwt.PyJWKSet.from_dict(_jwks())  # noqa: SLF001
 
 
+# The issuer a real token from this project carries. Read off a live
+# Supabase access token before issuer validation was switched on, so the
+# value below is observed rather than assumed.
+ISSUER = f"{settings.supabase_url}/auth/v1"
+
+
 def token(
     subject: str = SUBJECT,
     audience: str = "authenticated",
+    issuer: str | None = None,
     expires_in: int = 3600,
     email: str = "learner@example.test",
     key=None,
@@ -73,6 +80,7 @@ def token(
     claims = {
         "sub": subject,
         "aud": audience,
+        "iss": ISSUER if issuer is None else issuer,
         "exp": int(time.time()) + expires_in,
         "iat": int(time.time()),
         "email": email,
@@ -86,6 +94,29 @@ def token(
         algorithm=algorithm,
         headers={"kid": kid} if kid else None,
     )
+
+
+
+def _hand_signed_hs256(secret: bytes) -> str:
+    """An HS256 token signed with arbitrary bytes, built without PyJWT."""
+    import base64
+    import hmac
+    from hashlib import sha256
+
+    def segment(data: dict) -> bytes:
+        raw = json.dumps(data, separators=(",", ":")).encode()
+        return base64.urlsafe_b64encode(raw).rstrip(b"=")
+
+    header = segment({"alg": "HS256", "typ": "JWT", "kid": KID})
+    claims = segment({
+        "sub": SUBJECT, "aud": "authenticated", "iss": ISSUER,
+        "exp": int(time.time()) + 600, "iat": int(time.time()),
+    })
+    signing_input = header + b"." + claims
+    signature = base64.urlsafe_b64encode(
+        hmac.new(secret, signing_input, sha256).digest()
+    ).rstrip(b"=")
+    return (signing_input + b"." + signature).decode()
 
 
 def rejects(call, fragment: str = "") -> str:
@@ -169,7 +200,7 @@ def test_an_unsigned_token_is_refused():
         {"sub": SUBJECT, "aud": "authenticated", "exp": int(time.time()) + 60},
         key="", algorithm="none",
     )
-    rejects(lambda: verify_access_token(unsigned), "no signing algorithm")
+    rejects(lambda: verify_access_token(unsigned), "unacceptable signing algorithm")
 
 
 def test_gibberish_is_refused():
@@ -195,6 +226,130 @@ def test_a_subject_that_is_not_a_user_id_is_refused():
             "not a user id")
     rejects(lambda: verify_access_token(token(subject="../../etc/passwd")),
             "not a user id")
+
+
+def test_a_token_from_another_project_is_refused():
+    """The signature already says this, and `iss` says it cheaply.
+
+    A different Supabase project signs with different keys, so its
+    tokens fail on the signature anyway. Checking the issuer is the
+    second, independent answer to the same question — and the one that
+    still holds if a key ever appears in both key sets.
+    """
+    install_keys()
+    rejects(
+        lambda: verify_access_token(
+            token(issuer="https://someone-elses-project.supabase.co/auth/v1")
+        ),
+        "rejected",
+    )
+
+
+def test_a_token_with_no_issuer_is_refused():
+    install_keys()
+    rejects(lambda: verify_access_token(token(issuer=None, iss=None)), "rejected")
+
+
+def test_a_token_with_no_issued_at_is_refused():
+    install_keys()
+    unsigned_iat = token()
+    assert verify_access_token(unsigned_iat).user_id == SUBJECT
+
+    claims = {
+        "sub": SUBJECT, "aud": "authenticated", "iss": ISSUER,
+        "exp": int(time.time()) + 60,
+    }
+    without = jwt.encode(claims, _private, algorithm="ES256",
+                         headers={"kid": KID})
+    rejects(lambda: verify_access_token(without), "rejected")
+
+
+def test_only_the_algorithms_this_project_uses_are_accepted():
+    """A token does not get to nominate how it should be verified.
+
+    'none' is the famous case and is covered above. The rule that
+    actually holds the line is broader: the algorithm named in the
+    header is checked against a list this server chose, so anything
+    outside it is refused before a key is even looked up.
+    """
+    from app.auth.tokens import ALLOWED_ALGORITHMS
+
+    assert ALLOWED_ALGORITHMS == {"ES256", "RS256", "HS256"}
+    assert "none" not in ALLOWED_ALGORITHMS
+
+    install_keys()
+    for unacceptable in ["none", "NONE", "", "HS1", "ES512", "PS256"]:
+        forged = (
+            "eyJhbGciOiAi" + unacceptable + "In0.eyJzdWIiOiAieCJ9.".rstrip()
+        )
+        try:
+            verify_access_token(forged)
+        except InvalidToken:
+            continue
+        raise AssertionError(f"{unacceptable!r} was accepted")
+
+
+def test_the_public_key_is_never_used_as_a_shared_secret():
+    """Algorithm confusion, and why it cannot happen here.
+
+    The classic attack: take the PUBLIC verification key — which is
+    published, by design — and use it as the HMAC secret for an HS256
+    token, betting the server will hand whatever key it has to whatever
+    algorithm the token names. It cannot here, because the symmetric
+    branch reads a different, separately configured value and never the
+    key set.
+    """
+    install_keys()
+
+    # Hand-built, because PyJWT refuses to encode with a public key and
+    # an attacker is not using PyJWT. These are the exact bytes anybody
+    # can derive from the published key set.
+    from cryptography.hazmat.primitives import serialization
+
+    published = _private.public_key().public_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    forged = _hand_signed_hs256(published)
+
+    previous = settings.supabase_jwt_secret
+    try:
+        # No symmetric secret configured: refused for want of one, and
+        # the published key is never reached for.
+        settings.supabase_jwt_secret = ""
+        rejects(lambda: verify_access_token(forged), "SUPABASE_JWT_SECRET")
+
+        # A secret configured: still refused, because the secret is a
+        # different value and the public key is not tried as a fallback.
+        settings.supabase_jwt_secret = "a-legacy-symmetric-secret-of-realistic-length"
+        rejects(lambda: verify_access_token(forged), "rejected")
+    finally:
+        settings.supabase_jwt_secret = previous
+
+
+def test_a_flood_of_unknown_key_ids_does_not_flood_supabase():
+    """Refetching on an unknown kid must not be a request amplifier.
+
+    Without an interval, a caller sending random key ids makes this
+    server fetch the key set once per request, at no cost to them.
+    """
+    install_keys()
+    verify_access_token(token())  # warms the cache
+
+    fetches = {"count": 0}
+    original = tokens.keys._fetch  # noqa: SLF001
+
+    def counting():
+        fetches["count"] += 1
+        return original()
+
+    tokens.keys._fetch = counting  # noqa: SLF001
+    try:
+        for attempt in range(25):
+            rejects(lambda n=attempt: verify_access_token(token(kid=f"made-up-{n}")))
+        assert fetches["count"] <= 1, f"{fetches['count']} fetches for 25 requests"
+    finally:
+        tokens.keys._fetch = original  # noqa: SLF001
 
 
 # --------------------------------------------------------------------------
@@ -229,26 +384,39 @@ def test_a_symmetric_token_is_accepted_with_the_right_secret():
 # key rotation
 # --------------------------------------------------------------------------
 
-def test_an_unknown_key_id_refetches_once():
-    """Rotation should cost one fetch, not a restart."""
+def test_a_rotated_key_is_picked_up_without_a_restart():
+    """Rotation costs one fetch, not a redeploy — throttle or no throttle.
+
+    The interval added to stop unknown-kid floods must not turn a key
+    rotation into an outage, so this rotates a key for real: a second
+    key pair signs the token, the key set starts serving it, and the
+    token verifies once the interval has passed.
+    """
     install_keys()
     verify_access_token(token())  # warms the cache
 
-    fetches = {"count": 0}
-    original = tokens.keys._fetch  # noqa: SLF001
+    rotated = ec.generate_private_key(ec.SECP256R1())
+    rotated_kid = "rotated-in"
 
-    def counting():
-        fetches["count"] += 1
-        return original()
+    def rotated_jwks():
+        jwk = json.loads(jwt.algorithms.ECAlgorithm.to_jwk(rotated.public_key()))
+        jwk.update({"kid": rotated_kid, "use": "sig", "alg": "ES256"})
+        return jwt.PyJWKSet.from_dict({"keys": [jwk]})
 
-    tokens.keys._fetch = counting  # noqa: SLF001
+    signed_with_new_key = token(key=rotated, kid=rotated_kid)
+
+    # Inside the interval the cache holds the old set, so the new kid is
+    # unknown and the token is refused rather than triggering a fetch.
+    tokens.keys._fetch = rotated_jwks  # noqa: SLF001
+    rejects(lambda: verify_access_token(signed_with_new_key))
+
+    # Once the interval has passed, the refetch happens and the rotated
+    # key works. Rewound rather than waited for.
+    tokens.keys._fetched_at -= 10_000  # noqa: SLF001
     try:
-        # A kid the cache does not hold forces exactly one refetch, and
-        # the token is still refused because the key really is unknown.
-        rejects(lambda: verify_access_token(token(kid="rotated-in")))
-        assert fetches["count"] == 1
+        assert verify_access_token(signed_with_new_key).user_id == SUBJECT
     finally:
-        tokens.keys._fetch = original  # noqa: SLF001
+        install_keys()
 
 
 # --------------------------------------------------------------------------
@@ -357,6 +525,66 @@ def test_the_health_check_needs_no_credential():
 # --------------------------------------------------------------------------
 # identity is never taken from the body
 # --------------------------------------------------------------------------
+
+def test_a_failure_inside_a_route_says_nothing_about_the_inside():
+    """A 500 is not a place to publish a stack trace or a query.
+
+    This is the reason the routes no longer answer with str(exc).
+    SQLAlchemy renders its errors with the statement and its bound
+    parameters attached, and on the assessment path those parameters are
+    the learner's answers and the stored assessment — answer key
+    included.
+    """
+    import sqlalchemy.exc
+
+    install_keys()
+    original = main.build_learning_session
+
+    def explode(learner_id, prompt):
+        raise sqlalchemy.exc.ProgrammingError(
+            "INSERT INTO assessments (payload) VALUES (%(payload)s)",
+            {"payload": {"correct_option_id": "C", "secret": "s3cr3t"}},
+            Exception("relation does not exist"),
+        )
+
+    main.build_learning_session = explode
+    try:
+        response = client().post(
+            "/learn", json={"prompt": "x"},
+            headers={"Authorization": f"Bearer {token()}"},
+        )
+    finally:
+        main.build_learning_session = original
+
+    assert response.status_code == 500
+    body = response.text
+    assert response.json()["detail"] == main.INTERNAL_FAILURE
+    for leak in ["INSERT INTO", "payload", "correct_option_id", "s3cr3t",
+                 "assessments", "ProgrammingError", "relation does not exist"]:
+        assert leak not in body, f"a 500 leaked {leak!r}"
+
+
+def test_every_five_hundred_uses_the_same_fixed_message():
+    """Read off the source, so a new route cannot quietly reintroduce it."""
+    import ast
+    from pathlib import Path
+
+    source = Path(main.__file__).read_text(encoding="utf-8")
+    tree = ast.parse(source)
+
+    offenders = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        if not (isinstance(node.func, ast.Name)
+                and node.func.id == "HTTPException"):
+            continue
+        rendered = ast.unparse(node)
+        if "status_code=500" in rendered and "str(exc)" in rendered:
+            offenders.append(rendered)
+
+    assert not offenders, offenders
+
 
 def test_no_request_model_accepts_a_learner_id():
     """The browser cannot name whose progress a request touches.

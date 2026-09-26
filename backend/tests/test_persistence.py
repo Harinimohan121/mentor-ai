@@ -592,6 +592,244 @@ def test_a_video_job_belongs_to_the_learner_who_asked():
         remove(bob)
 
 
+def test_no_query_can_be_pointed_at_another_learner():
+    """Every read is scoped by user, checked against the statements.
+
+    Ownership is not a property of an id being hard to guess. These
+    tests prove the behaviour; this one proves the mechanism, by
+    watching the SQL and insisting that every SELECT against a learner's
+    tables names a user.
+
+    The tables listed are the ones that hold per-learner state. Anything
+    added to that list later has to be scoped too, or this fails.
+    """
+    import sqlalchemy as sa
+
+    from app.db.session import engine
+
+    scoped = {"learners", "concept_progress", "misconceptions",
+              "explanation_strategies", "learning_history",
+              "assessments", "assessment_submissions", "video_jobs"}
+
+    seen: list[str] = []
+
+    def watch(conn, cursor, statement, parameters, context, executemany):
+        seen.append(" ".join(statement.split()).lower())
+
+    sa.event.listen(engine(), "before_cursor_execute", watch)
+    learner_id = new_learner()
+    try:
+        record(learner_id, "Binary Search", 0.4, "struggling",
+               misconceptions=["a misunderstanding"])
+        seen.clear()
+
+        with scope():
+            learner_model.get_or_create_learner(learner_id)
+            learner_model.build_concept_context(learner_id, "binary_search")
+            learner_model.build_learner_context(learner_id)
+
+        selects = [q for q in seen if q.startswith("select")]
+        assert selects, "no queries were observed"
+
+        for query in selects:
+            touched = {table for table in scoped if table in query}
+            if not touched:
+                continue
+            assert "user_id" in query or "learners.user_id" in query, (
+                f"a read of {touched} names no user: {query[:160]}"
+            )
+    finally:
+        sa.event.remove(engine(), "before_cursor_execute", watch)
+        remove(learner_id)
+
+
+def test_one_learners_rows_are_invisible_to_another_at_every_table():
+    """User B cannot reach a single row of User A's, by any id they hold.
+
+    Walks each per-learner table with B's identity and A's ids. There is
+    no path that returns a row, because the id alone is never the key.
+    """
+    import sqlalchemy as sa
+
+    from app.db.models import (
+        AssessmentRow,
+        AssessmentSubmissionRow,
+        ConceptProgressRow,
+        Learner,
+        LearningHistoryRow,
+        MisconceptionRow,
+    )
+    from app.db.session import current_session
+
+    alice, bob = new_learner(), new_learner()
+    try:
+        record(alice, "Binary Search", 0.4, "struggling",
+               misconceptions=["a misunderstanding"], style="visual")
+        handle = issued(alice)
+        with scope():
+            claim(alice, handle)
+
+        with scope():
+            session = current_session()
+            bob_uuid = uuid.UUID(bob)
+
+            # The learner row itself.
+            assert session.get(Learner, bob_uuid) is None
+
+            # Progress, by A's concept id under B's identity.
+            assert session.scalar(
+                sa.select(ConceptProgressRow).where(
+                    ConceptProgressRow.user_id == bob_uuid,
+                    ConceptProgressRow.concept_id == "binary_search",
+                )
+            ) is None
+
+            # History, misconceptions, assessments, submissions.
+            for model in (LearningHistoryRow, MisconceptionRow):
+                assert session.scalar(
+                    sa.select(sa.func.count()).select_from(model)
+                    .where(model.user_id == bob_uuid)
+                ) == 0, model.__name__
+
+            assert session.scalar(
+                sa.select(AssessmentRow).where(
+                    AssessmentRow.assessment_id == handle,
+                    AssessmentRow.user_id == bob_uuid,
+                )
+            ) is None
+
+            assert session.scalar(
+                sa.select(AssessmentSubmissionRow).where(
+                    AssessmentSubmissionRow.assessment_id == handle,
+                    AssessmentSubmissionRow.user_id == bob_uuid,
+                )
+            ) is None
+
+        # And through the service layer, which is what a route reaches.
+        with scope():
+            assert learner_model.build_concept_context(bob, "binary_search") is None
+            bobs = learner_model.get_or_create_learner(bob)
+        assert bobs.concept_progress == {}
+        assert bobs.learning_history == []
+    finally:
+        remove(alice)
+        remove(bob)
+
+
+def test_another_learner_cannot_claim_a_submission_against_a_borrowed_handle():
+    """Not just reading: B must not be able to WRITE against A's sitting.
+
+    This is the regression test for a real defect. The submission row's
+    primary key is the assessment handle, so whoever inserts it owns it
+    — and the row used to be insertable by anybody, because the only
+    thing keeping a stranger away was that the orchestrator happened to
+    fetch the (user-scoped) assessment first. Reaching the claim with
+    somebody else's handle took their row and locked them out of their
+    own assessment permanently.
+
+    Refused twice now: by the repository, which checks ownership before
+    inserting, and by the composite foreign key, which will not let a
+    submission name an assessment issued to a different user.
+    """
+    from app.services.assessment_store import UnknownAssessment
+
+    alice, bob = new_learner(), new_learner()
+    try:
+        handle = issued(alice)
+
+        try:
+            with scope():
+                claim(bob, handle)
+        except UnknownAssessment:
+            pass
+        else:
+            raise AssertionError("another learner claimed A's sitting")
+
+        with scope():
+            assert assessment_store.recorded_submission(
+                alice, "binary_search", handle
+            ) is None, "another learner settled A's sitting"
+
+        # And A is not locked out of their own assessment.
+        with scope():
+            claim(alice, handle)
+        with scope():
+            assert assessment_store.recorded_submission(
+                alice, "binary_search", handle
+            ) is not None
+    finally:
+        remove(alice)
+        remove(bob)
+
+
+def test_the_database_itself_refuses_a_borrowed_handle():
+    """Not only the repository check — the schema says no as well.
+
+    Defence in depth, and the layer that survives a refactor of the one
+    above it. Written against the raw table so it cannot be satisfied by
+    the application code being careful.
+    """
+    import sqlalchemy as sa
+
+    from app.db.models import AssessmentSubmissionRow
+    from app.db.session import current_session
+
+    alice, bob = new_learner(), new_learner()
+    try:
+        handle = issued(alice)
+
+        try:
+            with scope():
+                session = current_session()
+                session.add(
+                    AssessmentSubmissionRow(
+                        assessment_id=handle,
+                        user_id=uuid.UUID(bob),
+                        concept_id="binary_search",
+                        answers={}, score=1.0, understanding="mastered",
+                        adaptation_action="move_to_next", evidence={},
+                    )
+                )
+                session.flush()
+        except sa.exc.IntegrityError:
+            pass
+        else:
+            raise AssertionError("the foreign key allowed a borrowed handle")
+    finally:
+        remove(alice)
+        remove(bob)
+
+
+def test_a_video_job_row_is_reachable_only_by_its_own_owner():
+    """Metadata stays private even though the finished file is not."""
+    from app.db import video_job_repo
+
+    alice, bob = new_learner(), new_learner()
+    job = "a-shared-lesson-0123456789abcdef"
+    try:
+        video_job_repo.record(alice, LessonVideo(
+            job_id=job, status="failed",
+            error="The video for this lesson could not be prepared.",
+        ))
+
+        assert video_job_repo.find(bob, job) is None
+        assert video_job_repo.owns(bob, job) is False
+
+        # Even the failure reason — which says something about A's
+        # render — is not readable by B.
+        mine = video_job_repo.find(alice, job)
+        assert mine is not None and mine.error
+
+        # Two learners CAN share one job id, and then each has a row.
+        video_job_repo.record(bob, LessonVideo(
+            job_id=job, status="ready", video_url=f"/videos/{job}.mp4"))
+        assert video_job_repo.find(alice, job).status == "failed"
+        assert video_job_repo.find(bob, job).status == "ready"
+    finally:
+        remove(alice)
+        remove(bob)
+
+
 # --------------------------------------------------------------------------
 # idempotency
 # --------------------------------------------------------------------------

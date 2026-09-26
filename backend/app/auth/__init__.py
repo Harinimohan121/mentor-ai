@@ -12,14 +12,8 @@ issues, locally, against the project's published public keys.
 
 from app.auth.dependencies import (
     AuthenticatedUser,
-    current_user,
+    CurrentUser,
     get_current_user,
-    optional_user,
 )
 
-__all__ = [
-    "AuthenticatedUser",
-    "current_user",
-    "get_current_user",
-    "optional_user",
-]
+__all__ = ["AuthenticatedUser", "CurrentUser", "get_current_user"]

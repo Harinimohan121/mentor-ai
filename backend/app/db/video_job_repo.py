@@ -91,9 +91,14 @@ def owns(learner_id: str, job_id: str) -> bool:
     a content digest and two learners taught the same lesson share it —
     but they do not share a row, so ownership is a fact the database can
     answer rather than something inferred from the id.
+
+    Answers False when there is no database, rather than True. An
+    ownership check that fails open is the wrong kind of convenient:
+    without persistence the only authority on who asked is the job
+    runner's own record, and the caller consults that first.
     """
     if not is_configured():
-        return True
+        return False
     try:
         with session_scope():
             return (

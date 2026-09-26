@@ -165,7 +165,7 @@ cd backend
 .venv/Scripts/python tests/test_evaluation.py
 ```
 
-590 tests, none of which call Gemini **and none of which touch a database**. The agents are stubbed, and
+611 tests, none of which call Gemini **and none of which touch a database**. The agents are stubbed, and
 `tests/no_gemini.py` replaces the one function every route to the API passes
 through, so a test that reaches for the live model fails with *Real Gemini
 calls are forbidden during tests* rather than spending quota.
@@ -181,7 +181,7 @@ The database is exercised by one file, which opts in explicitly and skips
 cleanly when `DATABASE_URL` is unset:
 
 ```bash
-.venv/Scripts/python tests/test_persistence.py   # 26 tests, real PostgreSQL
+.venv/Scripts/python tests/test_persistence.py   # 31 tests, real PostgreSQL
 ```
 
 Those are the only tests that need a connection, and every learner they create
@@ -201,6 +201,27 @@ real components to HTML with `react-dom/server`, which is how the three
 next-lesson states are checked to actually reach the page as three
 different things. Effects do not run under static rendering, so timers and
 playback are covered by the pure tests rather than claimed here.
+
+### Running the suites
+
+There is no pytest, and that is deliberate rather than an omission: the
+project's tests are plain assertion scripts with a runner at the bottom of
+each file, which is why they can be run one at a time while working on one
+thing. A `conftest.py` exists so `pytest` would also work if it were
+installed, but nothing depends on it.
+
+```bash
+cd backend
+for f in tests/test_*.py; do .venv/Scripts/python "$f"; done   # everything
+.venv/Scripts/python tests/test_auth.py                        # just one
+```
+
+```bash
+cd frontend
+npm test          # node --test, no framework, no jsdom
+npm run build     # tsc -b && vite build
+npm run lint
+```
 
 ## Layout
 
@@ -261,6 +282,24 @@ learner
    ↓  PostgreSQL                 every query scoped to that id
 ```
 
+What a token has to satisfy before it is believed:
+
+| | |
+|---|---|
+| signature | against the project's published key, by key id |
+| `alg` | on a fixed allow-list. The token names its own algorithm, so the name is checked rather than used — `none` is refused by not being on the list, along with everything else |
+| `iss` | this project's auth endpoint, `{SUPABASE_URL}/auth/v1` |
+| `aud` | `authenticated` — an access token, not one issued for something else |
+| `exp` | not expired; `iat` required |
+| `sub` | present, and a UUID, because that value keys every row |
+
+Algorithm confusion is impossible here rather than merely unlikely: the
+symmetric branch reads `SUPABASE_JWT_SECRET`, a different and separately
+configured value, so the published verification key is never reachable as an
+HMAC secret. An unknown key id refetches the key set — that is how rotation
+works without a restart — but no more than once a minute, so a caller sending
+made-up key ids cannot turn each request into an outbound fetch.
+
 **The browser no longer says who it is.** It used to: a learner id was
 generated in the browser, kept in `localStorage` and sent in the request body,
 which meant the caller chose whose progress a request read and wrote. That
@@ -283,13 +322,35 @@ public      GET  /                     a health check should not need a credenti
 protected   everything else
 ```
 
-`/videos` is the deliberate exception. A `<video>` element cannot send an
-`Authorization` header, so protecting it would mean pulling whole files through
-JavaScript into blob URLs — which breaks range requests, and therefore seeking.
-What stands in its place is that a video id is a digest of the lesson it
-renders: the name is unguessable, the same lesson produces the same file for
-everyone, and the file holds no learner data. This is a documented trade-off,
-not an oversight.
+`/videos` is the deliberate exception, and the wording matters:
+
+> Finished educational video artifacts are publicly retrievable by their
+> opaque content URL, because they are learner-independent artifacts. Private
+> learner state and video-job metadata remain authenticated.
+
+**The URL is not an authentication boundary and is not described as one.** A
+`<video>` element cannot send an `Authorization` header, so protecting this
+route would mean pulling whole files through JavaScript into blob URLs, which
+breaks range requests and therefore seeking. What stands in its place is a
+property of the artifact, and `tests/test_video_privacy.py` holds it to that
+rather than leaving it as a claim in prose:
+
+- a video id is computed from the lesson and nothing else — its title, and a
+  SHA-256 of its serialization
+- `VisualLesson` has no field that can hold a learner id, an email or an
+  assessment id, so the content cannot carry one
+- the renderer, the layout module, the composer and the storage layer never
+  mention a learner; `request_lesson_video` takes one and
+  `build_lesson_video` does not, which is where the boundary is
+- two learners asking for the same lesson get one job, one file and one render
+
+One thing that is true and worth stating plainly: an *adapted* lesson is
+planned against a misconception the learner demonstrated, so its teaching is
+shaped by their attempt. What it contains is an explanation of the concept —
+no identifier, no answer, no score — and the file is named by a digest of
+itself. That is a reasonable thing to serve from an opaque URL; it is not the
+same claim as "nobody else could ever read it", and this project does not make
+that claim.
 
 ## Persistence
 
@@ -348,6 +409,40 @@ inside the committing transaction. Two simultaneous submissions cannot both
 win: the loser's insert is refused, its learner update is rolled back with it,
 and it replays the winner's outcome. A restart between the two does not reopen
 the question, because the claim is a row rather than a dictionary entry.
+
+Because the handle is that table's primary key, whoever inserts the row owns
+it — so the row has to be unreachable by anybody else. It is refused twice:
+the repository checks that the assessment was issued to the caller before
+inserting, and the foreign key names the *pair* `(assessment_id, user_id)`, so
+the database will not accept a submission against an assessment belonging to
+someone else. Without the second of those, reaching the claim with a borrowed
+handle would take its owner's row and lock them out of their own assessment
+permanently.
+
+### Verifying signup by hand
+
+Signup is the one part of the authentication flow that cannot be exercised by
+an automated test here. With *Confirm email* enabled — Supabase's default —
+every signup sends a mail, and a project on the free tier exhausts its
+transactional email quota after a couple of attempts, answering `429 email
+rate limit exceeded`. That is a quota, not a defect, and it is not worked
+around by weakening anything: the states signup can reach are covered by
+`src/test/session.test.ts` and `src/test/authRender.test.ts`.
+
+To check it end to end yourself:
+
+1. Open the frontend, choose **Sign up**, and use an address you can read.
+2. Expect the **Check your email** screen — signup succeeded and returned no
+   session, which is correct, not a failure.
+3. Open the link in the mail, then come back and **Sign in**.
+4. Ask Mentor something, answer the assessment, and sign out.
+5. Sign in again: the concept you attempted should be resumed rather than
+   restarted, and the Details panel should show the same `user_id`.
+
+With *Confirm email* turned off — Authentication → Sign In / Providers →
+Email — step 2 becomes an immediate sign-in and no mail is sent. That is a
+reasonable setting for development. It is a project-level toggle, so the
+automated tests do not change it.
 
 ## Rendering a lesson to video
 

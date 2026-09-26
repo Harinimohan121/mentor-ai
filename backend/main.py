@@ -49,6 +49,27 @@ from app.services.tts import configure_from_settings
 
 logger = logging.getLogger("mentor.api")
 
+# What a caller is told when something inside fails.
+#
+# Deliberately one fixed sentence. Routes used to answer with str(exc),
+# which reads fine for a Gemini timeout and very badly for a database
+# error: SQLAlchemy renders those with the statement and its bound
+# parameters attached, and on the assessment path those parameters are
+# the learner's answers and the stored assessment — answer key included.
+# A 500 is not a place to publish either.
+INTERNAL_FAILURE = "Something went wrong handling this request."
+
+
+def failed(where: str, exc: Exception) -> HTTPException:
+    """Log what actually happened; tell the caller only that it did.
+
+    The correlation id already on this request ties the two together, so
+    the detail is one grep away for whoever runs the server and nowhere
+    at all for whoever called it.
+    """
+    logger.exception("%s failed", where)
+    return HTTPException(status_code=500, detail=INTERNAL_FAILURE)
+
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
@@ -214,12 +235,12 @@ def video_job(job_id: str, user: AuthenticatedUser = AUTHENTICATED):
     answer is bad news. Only an unknown handle is a 404.
     """
     found = video_jobs.jobs.get(job_id)
-    if found is not None:
-        owner = video_jobs.jobs.owner_of(job_id)
-        # A job this process started for somebody else is not this
-        # learner's to read. A job with no owner at all predates any
-        # learner being attached to it, which only happens in tests.
-        if owner is not None and owner != user.learner_id:
+    if found is not None and video_jobs.jobs.is_owned(job_id):
+        # A job this process is running for other people is not this
+        # learner's to read. A job nobody is recorded against predates
+        # any learner being attached to it, which happens only in tests
+        # and in a render triggered directly.
+        if not video_jobs.jobs.is_owned_by(job_id, user.learner_id):
             found = None
 
     if found is None and database_configured():
@@ -308,7 +329,7 @@ def chat(request: ChatRequest, user: AuthenticatedUser = AUTHENTICATED):
     try:
         reply = generate_reply(request.prompt)
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        raise failed("chat", exc) from exc
     return ChatResponse(reply=reply)
 
 
@@ -328,7 +349,7 @@ def concept_analysis(
     try:
         return analyze_concept(request.prompt)
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        raise failed("concept_analysis", exc) from exc
 
 
 class LearnRequest(BaseModel):
@@ -355,7 +376,7 @@ def learn(request: LearnRequest, user: AuthenticatedUser = AUTHENTICATED):
     try:
         return build_learning_session(user.learner_id, request.prompt)
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        raise failed("learn", exc) from exc
 
 
 class RespondRequest(BaseModel):
@@ -400,9 +421,14 @@ def respond(request: RespondRequest, user: AuthenticatedUser = AUTHENTICATED):
         # The handle is the client's to get right, and the usual cause is
         # a server restart rather than a bug — 404 rather than 500 so the
         # frontend can tell the learner to start the lesson again.
+        #
+        # This detail IS returned, unlike the 500s above, because
+        # UnknownAssessment carries one fixed learner-safe sentence and
+        # says the same thing whether the handle never existed or
+        # belongs to somebody else.
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        raise failed("respond", exc) from exc
 
 
 class ExplanationRequest(BaseModel):
@@ -421,7 +447,7 @@ def concept_explanation(
     try:
         return create_concept_explanation(request.concept)
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        raise failed("concept_explanation", exc) from exc
 
 
 class AssessmentRequest(BaseModel):
@@ -451,7 +477,7 @@ def assessment(
             explanation=request.explanation,
         )
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        raise failed("assessment", exc) from exc
 
 
 class EvaluateAssessmentRequest(BaseModel):
@@ -479,7 +505,7 @@ def evaluate(
         review = grade_submission(request.assessment, submission)
         return evaluate_assessment(request.concept, review)
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        raise failed("evaluate", exc) from exc
 
 
 class AdaptationRequest(BaseModel):
@@ -502,4 +528,4 @@ def adaptation(
             request.result,
         )
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        raise failed("adaptation", exc) from exc

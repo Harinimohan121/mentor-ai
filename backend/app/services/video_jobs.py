@@ -85,10 +85,17 @@ class VideoJobs:
         self._lock = threading.Lock()
         self._jobs: dict[str, LessonVideo] = {}
         self._futures: dict[str, Future] = {}
-        # Who asked for each job, so its state can be recorded against
-        # them. Not part of the render: the same lesson produces the
-        # same bytes whoever requested it.
-        self._owners: dict[str, str] = {}
+        # Who asked for each job. A SET rather than one name, because a
+        # job id is a digest of the lesson: two learners taught the same
+        # lesson genuinely share one job and one file, and recording only
+        # the most recent of them left the earlier one's row stuck at
+        # 'queued' forever while the render they were waiting for
+        # finished under somebody else's name.
+        #
+        # Not part of the render. The same lesson produces the same bytes
+        # whoever requested it, and who requested it never reaches the
+        # renderer.
+        self._owners: dict[str, set[str]] = {}
         self._pool = ThreadPoolExecutor(
             max_workers=max_workers, thread_name_prefix="mentor-render"
         )
@@ -113,7 +120,8 @@ class VideoJobs:
         job_id = video_storage.video_id_for(lesson)
         store = video_storage.storage
         if learner_id:
-            self._owners[job_id] = learner_id
+            with self._lock:
+                self._owners.setdefault(job_id, set()).add(learner_id)
 
         with self._lock:
             # Already rendered in an earlier run or an earlier session.
@@ -177,10 +185,24 @@ class VideoJobs:
         with self._lock:
             return self._jobs.get(job_id)
 
-    def owner_of(self, job_id: str) -> str | None:
-        """Who asked for this job in this process, if anyone did."""
+    def owners_of(self, job_id: str) -> set[str]:
+        """Everyone who asked for this job in this process."""
         with self._lock:
-            return self._owners.get(job_id)
+            return set(self._owners.get(job_id, ()))
+
+    def is_owned_by(self, job_id: str, learner_id: str) -> bool:
+        """Whether this learner asked for this job in this process."""
+        with self._lock:
+            return learner_id in self._owners.get(job_id, ())
+
+    def is_owned(self, job_id: str) -> bool:
+        """Whether anyone at all is recorded as having asked for it.
+
+        False means the job predates any learner being attached to it,
+        which happens in tests and in a render triggered directly.
+        """
+        with self._lock:
+            return bool(self._owners.get(job_id))
 
     # -- doing ----------------------------------------------------------
 
@@ -231,9 +253,11 @@ class VideoJobs:
                     f"job {job_id} cannot be ready without a video_url"
                 )
             self._jobs[job_id] = value
-            owner = self._owners.get(job_id)
+            owners = set(self._owners.get(job_id, ()))
 
-        if owner:
+        # Every learner waiting on this job, not just the last one to ask.
+        # Missing one leaves them polling a row that never moves.
+        for owner in owners:
             self._record(owner, value)
 
     # -- testing ---------------------------------------------------------
@@ -274,7 +298,8 @@ class InlineVideoJobs(VideoJobs):
         job_id = video_storage.video_id_for(lesson)
         store = video_storage.storage
         if learner_id:
-            self._owners[job_id] = learner_id
+            with self._lock:
+                self._owners.setdefault(job_id, set()).add(learner_id)
 
         with self._lock:
             existing = self._jobs.get(job_id)

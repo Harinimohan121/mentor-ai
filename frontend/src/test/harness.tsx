@@ -23,7 +23,11 @@ import { AdaptationView } from "../components/AdaptationView";
 import { AppShell } from "../components/AppShell";
 import { AssessmentResultView } from "../components/AssessmentResultView";
 import { AssessmentView } from "../components/AssessmentView";
-import { AuthScreen, AuthUnconfigured } from "../components/AuthScreen";
+import {
+  AuthScreen,
+  AuthUnconfigured,
+  ConfirmEmailNotice,
+} from "../components/AuthScreen";
 import { ConceptExplanationView } from "../components/ConceptExplanationView";
 import { LearningJourney } from "../components/LearningJourney";
 import { LearningPlanView } from "../components/LearningPlanView";
@@ -126,4 +130,8 @@ export function renderShell(
       <p>the learning interface</p>
     </AppShell>,
   );
+}
+
+export function renderConfirmEmail(email: string): string {
+  return html(<ConfirmEmailNotice email={email} onBack={() => {}} />);
 }

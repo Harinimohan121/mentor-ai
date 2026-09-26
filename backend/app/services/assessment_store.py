@@ -200,6 +200,7 @@ class DatabaseAssessmentStore:
         from app.db.assessment_repo import (
             SubmissionAlreadyRecorded as RepoAlreadyRecorded,
         )
+        from app.db.assessment_repo import UnknownAssessment as RepoUnknown
 
         try:
             assessment_repo.claim(
@@ -212,6 +213,8 @@ class DatabaseAssessmentStore:
                 adaptation_action=adaptation_action,
                 evidence=evidence,
             )
+        except RepoUnknown as exc:
+            raise UnknownAssessment(str(exc)) from exc
         except RepoAlreadyRecorded as exc:
             raise SubmissionAlreadyRecorded(str(exc)) from exc
 

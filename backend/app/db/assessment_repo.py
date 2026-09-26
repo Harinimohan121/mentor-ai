@@ -33,6 +33,10 @@ class SubmissionAlreadyRecorded(RuntimeError):
     """This sitting was claimed by another transaction. Replay instead."""
 
 
+class UnknownAssessment(ValueError):
+    """No assessment matches this handle for this learner and concept."""
+
+
 def _user_id(learner_id: str) -> uuid.UUID:
     from app.db.learner_repo import as_user_id
 
@@ -139,6 +143,23 @@ def claim(
     # function exists to produce.
     row = _row(assessment_id, learner_id, concept_id)
 
+    # A sitting belongs to whoever the assessment was issued to, and
+    # this is where that is enforced rather than assumed.
+    #
+    # It used to be assumed. The orchestrator fetches the assessment —
+    # user-scoped — before it ever gets here, so no request could reach
+    # this function with somebody else's handle. That made the property
+    # true by ordering rather than by construction: anybody who claimed
+    # a handle they did not own would take the submission row, whose
+    # primary key is the handle, and lock its real owner out of their
+    # own assessment permanently. The database now refuses it too, via
+    # the composite foreign key; this refuses it first, and says why.
+    if row is None:
+        raise UnknownAssessment(
+            "this assessment is no longer available — it may have expired "
+            "when the server restarted; start the lesson again"
+        )
+
     session.add(
         AssessmentSubmissionRow(
             assessment_id=assessment_id,
@@ -151,8 +172,7 @@ def claim(
             evidence=evidence,
         )
     )
-    if row is not None:
-        row.status = "answered"
+    row.status = "answered"
 
     try:
         session.flush()

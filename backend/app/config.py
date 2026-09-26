@@ -96,6 +96,19 @@ class Settings:
         "SUPABASE_JWT_AUDIENCE", "authenticated"
     )
 
+    # Who issued it. GoTrue sets `iss` to the project's auth endpoint,
+    # so the default is derived rather than configured — but it stays
+    # overridable for a self-hosted deployment that answers on another
+    # host. Checked against a live token before being relied on.
+    _jwt_issuer_override: str = os.environ.get("SUPABASE_JWT_ISSUER", "")
+
+    @property
+    def supabase_jwt_issuer(self) -> str:
+        """The `iss` this project's access tokens must carry."""
+        if self._jwt_issuer_override:
+            return self._jwt_issuer_override
+        return f"{self.supabase_url}/auth/v1" if self.supabase_url else ""
+
     @property
     def jwks_url(self) -> str:
         """Where this project publishes the public half of its signing keys."""
