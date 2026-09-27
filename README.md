@@ -165,7 +165,7 @@ cd backend
 .venv/Scripts/python tests/test_evaluation.py
 ```
 
-645 tests, none of which call Gemini **and none of which touch a database**. The agents are stubbed, and
+674 tests, none of which call Gemini **and none of which touch a database**. The agents are stubbed, and
 `tests/no_gemini.py` replaces the one function every route to the API passes
 through, so a test that reaches for the live model fails with *Real Gemini
 calls are forbidden during tests* rather than spending quota.
@@ -181,7 +181,7 @@ The database is exercised by one file, which opts in explicitly and skips
 cleanly when `DATABASE_URL` is unset:
 
 ```bash
-.venv/Scripts/python tests/test_persistence.py   # 31 tests, real PostgreSQL
+.venv/Scripts/python tests/test_persistence.py   # 32 tests, real PostgreSQL
 ```
 
 Those are the only tests that need a connection, and every learner they create
@@ -191,7 +191,7 @@ or resets a schema.
 ```bash
 cd frontend
 npm run build      # type-checks and builds
-npm test           # 63 tests
+npm test           # 125 tests
 ```
 
 The frontend suite runs on Node's own test runner and adds no dependency.
@@ -418,6 +418,54 @@ the database will not accept a submission against an assessment belonging to
 someone else. Without the second of those, reaching the claim with a borrowed
 handle would take its owner's row and lock them out of their own assessment
 permanently.
+
+### When Gemini is slow or unavailable
+
+Mentor depends on one external model, and it is not always there: during
+validation it returned `504 DEADLINE_EXCEEDED` on several consecutive lesson
+requests, and a one-word probe answered in 9 seconds and then timed out on the
+identical request. The application is built to fail cleanly when that happens.
+
+**One retry boundary.** The Gemini client retries `429` and `503` — four
+attempts, 1s/2s/4s backoff — and nothing above it retries anything. `504` is
+deliberately not retried: it arrives after the provider has spent its whole
+~60s deadline, so an automatic retry would double a one-minute wait inside a
+request that makes five such calls in sequence.
+
+**Every failure is named once, at that boundary** (`services/llm_errors.py`),
+and reaches the browser as Mentor's own contract rather than the provider's
+exception:
+
+| code | HTTP | meaning | retry offered |
+|---|---|---|---|
+| `UPSTREAM_TEMPORARY` | 503 | timeout, 5xx, dropped connection | yes |
+| `UPSTREAM_QUOTA` | 503 | rate limit or quota exhausted | no — "try again later" |
+| `UPSTREAM_INVALID_OUTPUT` | 502 | the call worked; the lesson broke its contract | yes |
+| `CONFIGURATION` | 500 | no key, rejected key, unknown model | no |
+| `INVALID_REQUEST` | 422 | a submission that doesn't match its assessment | no |
+| `INTERNAL` | 500 | anything unrecognised — a bug, not blamed on the model | yes |
+
+The body is `{"detail": {"code", "message", "retryable"}}`. The message is a
+fixed sentence; provider payloads, keys and paths stay in the server log under
+the request's correlation id.
+
+**A failed lesson leaves nothing behind.** Every model call in `/learn` runs
+before anything is stored, and the video is requested last. It used to be
+requested before the assessment was generated, so an assessment call that
+timed out left a render running for a lesson nobody received. The worst a
+failed `/learn` leaves now is an empty learner profile. A failed grading call
+in `/learn/respond` happens before the commit, so the attempt isn't counted
+and resubmitting is a first submission.
+
+**The browser only listens to its latest request.** Each lesson request and
+each submission goes through a gate: starting another request, or pressing
+Home, invalidates every earlier one, and a result arriving afterwards is
+dropped unread. A lesson abandoned a minute ago cannot reappear over the
+question box, and a late failure cannot overwrite a newer success. Home is
+available while a lesson is being prepared. The loading screen describes what
+Mentor does without claiming any stage is finished, says so when a wait is
+unusually long, and gives up after three minutes with a clear message rather
+than looking frozen.
 
 ### Verifying signup by hand
 
