@@ -165,7 +165,7 @@ cd backend
 .venv/Scripts/python tests/test_evaluation.py
 ```
 
-611 tests, none of which call Gemini **and none of which touch a database**. The agents are stubbed, and
+645 tests, none of which call Gemini **and none of which touch a database**. The agents are stubbed, and
 `tests/no_gemini.py` replaces the one function every route to the API passes
 through, so a test that reaches for the live model fails with *Real Gemini
 calls are forbidden during tests* rather than spending quota.
@@ -664,3 +664,31 @@ Nine element kinds are drawn — `array`, `text`, `pointer`, `label`, `arrow`,
 `group`, `code`, `stack`, `node` — each by one function in the `DRAWERS`
 registry. ffmpeg does not need to be installed; `imageio-ffmpeg` brings its
 own.
+
+### Everything the lesson describes is in the frame
+
+Videos render on a **white** ground. Every colour pair a state uses is checked
+by a test against WCAG contrast (4.5:1 for text on its fill), and the four
+states differ in lift and border weight as well as colour, so they survive a
+monochrome projector.
+
+Layout fits content to the canvas rather than the other way round. Before this,
+a band was laid out at its natural size whatever it held, which broke in the
+most common case: a binary-search array of twelve values breached the margin,
+thirteen ran off both edges, and ten stack frames ran under the caption. Now:
+
+| | |
+|---|---|
+| rows of cells or nodes | scaled down until the row fits inside the margins; type scales with the cell |
+| stacks | scaled to the stage height; annotations go **beside** a stack item, since under it is the item below |
+| text | wrapped with the real font at layout time, so a block's reserved height is the height it draws in (capped at four lines, with a visible `…`) |
+| code | up to twelve lines, then a visible `… N more lines` |
+| groups | clamped to the stage, with room reserved for their label |
+| a scene too tall for the stage | the whole scene shrinks by one factor, so side-by-side things keep their relative sizes |
+| several annotations on one target | a row each; an arrow's shaft moves off-centre so it doesn't cross their words |
+
+Layout still imports nothing but `dataclasses` and the lesson models. Text
+measurement is passed in by the renderer, so geometry remains testable as
+arithmetic. `tests/test_video_completeness.py` checks, for arrays up to 40
+cells, stacks up to 24 and every other kind, that every box lands inside the
+frame.
