@@ -11,19 +11,25 @@ from app.agents.assessment import create_assessment, evaluate_assessment
 from app.agents.concept_analysis import analyze_concept
 from app.agents.concept_explanation import create_concept_explanation
 from app.config import settings
+from app.agents.adaptation import AdaptationDecisionInvalid
 from app.models.learning import (
     AdaptationDecision,
     AdaptationOutcome,
     Assessment,
+    AssessmentInvalid,
     AssessmentResult,
+    AssessmentResultInvalid,
     AssessmentSubmission,
+    AssessmentSubmissionInvalid,
     ConceptAnalysis,
     ConceptExplanation,
+    ConceptExplanationInvalid,
     LearningPlan,
     LearningSession,
     SubmittedAnswer,
     VisualExplanation,
     VisualLesson,
+    VisualLessonInvalid,
     grade_submission,
 )
 from app.auth import AuthenticatedUser, get_current_user
@@ -45,6 +51,7 @@ from app.services import (
 from app.services.assessment_store import UnknownAssessment
 from app.services.evaluation import EvaluationResult, evaluate_visual_lesson
 from app.services.gemini import generate_reply
+from app.services.llm_errors import classify
 from app.services.tts import configure_from_settings
 
 logger = logging.getLogger("mentor.api")
@@ -60,15 +67,133 @@ logger = logging.getLogger("mentor.api")
 INTERNAL_FAILURE = "Something went wrong handling this request."
 
 
+class Failure(BaseModel):
+    """What a client is told when a request cannot be completed.
+
+    Mentor's own contract, and deliberately small. `code` is what a client
+    branches on; it never names the provider or its exception type, so the
+    frontend is not coupled to which model happens to be behind the API.
+    `retryable` says whether sending the same request again could
+    reasonably work — true for a timeout, false for an exhausted quota or
+    a missing key, where an inviting "try again" button would only
+    produce the same failure faster.
+
+    Sent as the `detail` of an HTTPException, which is FastAPI's own
+    convention for error bodies.
+    """
+
+    code: str
+    message: str
+    retryable: bool
+
+
+# code -> (HTTP status, what the learner is told, whether to offer retry)
+#
+# The statuses describe Mentor's position, not the provider's: an
+# exhausted upstream quota is 503 here, not 429, because this client did
+# nothing wrong and is not the one being rate-limited.
+FAILURES: dict[str, tuple[int, str, bool]] = {
+    "UPSTREAM_TEMPORARY": (
+        503,
+        "Mentor couldn't reach its AI service just now. Please try again "
+        "in a moment.",
+        True,
+    ),
+    "UPSTREAM_QUOTA": (
+        503,
+        "Mentor's AI service is temporarily unavailable. Please try again "
+        "later.",
+        False,
+    ),
+    "UPSTREAM_INVALID_OUTPUT": (
+        502,
+        "Mentor received an incomplete lesson from its AI service. Trying "
+        "again usually works.",
+        True,
+    ),
+    "CONFIGURATION": (
+        500,
+        "Mentor isn't configured correctly, so it can't prepare lessons "
+        "right now.",
+        False,
+    ),
+    "INVALID_REQUEST": (
+        422,
+        "That submission doesn't match the assessment it was sent for.",
+        False,
+    ),
+    "INTERNAL": (500, INTERNAL_FAILURE, True),
+}
+
+# Model output that arrived but broke its contract. Raised by the
+# validators after a successful call, so they are the model's failure,
+# not Mentor's, and a fresh generation may well pass.
+_CONTRACT_FAILURES = (
+    ConceptExplanationInvalid,
+    VisualLessonInvalid,
+    AssessmentInvalid,
+    AssessmentResultInvalid,
+    AdaptationDecisionInvalid,
+)
+
+_KIND_TO_CODE = {
+    "temporary": "UPSTREAM_TEMPORARY",
+    "quota": "UPSTREAM_QUOTA",
+    "configuration": "CONFIGURATION",
+    "invalid_output": "UPSTREAM_INVALID_OUTPUT",
+}
+
+
+def failure_code(exc: BaseException) -> str:
+    """Which entry of FAILURES this exception is."""
+    upstream = classify(exc)
+    if upstream is not None:
+        return _KIND_TO_CODE[upstream.kind]
+    if isinstance(exc, _CONTRACT_FAILURES):
+        return "UPSTREAM_INVALID_OUTPUT"
+    if isinstance(exc, AssessmentSubmissionInvalid):
+        return "INVALID_REQUEST"
+    return "INTERNAL"
+
+
 def failed(where: str, exc: Exception) -> HTTPException:
-    """Log what actually happened; tell the caller only that it did.
+    """Log what actually happened; tell the caller what kind of thing it was.
+
+    The caller gets a code, one fixed sentence and whether retrying makes
+    sense — never the exception's own text. That text is where a provider
+    payload, a SQL statement with its parameters, or a stored answer key
+    would appear, and a response is not a place to publish any of them.
 
     The correlation id already on this request ties the two together, so
-    the detail is one grep away for whoever runs the server and nowhere
-    at all for whoever called it.
+    the detail is one grep away for whoever runs the server. Upstream
+    failures are logged as warnings with their kind and status rather than
+    as tracebacks: a model timing out is an event, not a defect.
     """
-    logger.exception("%s failed", where)
-    return HTTPException(status_code=500, detail=INTERNAL_FAILURE)
+    code = failure_code(exc)
+    status, message, retryable = FAILURES[code]
+
+    if code.startswith("UPSTREAM_") or code == "CONFIGURATION":
+        upstream = classify(exc)
+        observability.event(
+            observability.LLM_UNAVAILABLE,
+            route=where,
+            code=code,
+            provider_status=upstream.status if upstream else None,
+        )
+        logger.warning(
+            "%s failed: %s (provider status %s)",
+            where, code, upstream.status if upstream else None,
+            exc_info=code in ("CONFIGURATION", "UPSTREAM_INVALID_OUTPUT"),
+        )
+    elif code == "INVALID_REQUEST":
+        logger.info("%s refused an invalid submission", where)
+    else:
+        logger.exception("%s failed", where)
+
+    return HTTPException(
+        status_code=status,
+        detail=Failure(code=code, message=message, retryable=retryable).model_dump(),
+    )
 
 
 @asynccontextmanager

@@ -5,6 +5,7 @@ from google.genai import types
 from pydantic import BaseModel
 
 from app.config import settings
+from app.services.llm_errors import LLMFailure, classify
 
 _client: genai.Client | None = None
 
@@ -19,6 +20,16 @@ T = TypeVar("T", bound=BaseModel)
 # Only genuinely transient statuses are listed: 4xx validation errors and
 # malformed-response errors are NOT retried, since retrying them would just
 # fail again more slowly.
+#
+# 504 is deliberately absent too, and that was re-examined rather than
+# assumed. A 504 DEADLINE_EXCEEDED arrives after the provider has already
+# spent its full ~60s deadline, so one automatic retry doubles the wait
+# for a single agent step to two minutes — inside a /learn request that
+# makes five such calls in sequence, with the learner watching a spinner.
+# A 503 comes back almost at once; a 504 does not. The better answer to a
+# 504 is to fail the request clearly and let the learner retry it, which
+# the frontend now offers. This stays the ONE retry boundary: nothing
+# above it — no agent, no orchestrator, no route — retries anything.
 RETRY_OPTIONS = types.HttpRetryOptions(
     attempts=4,  # the original request plus up to 3 retries
     initial_delay=1.0,  # seconds before the first retry
@@ -49,12 +60,45 @@ def get_client() -> genai.Client:
     return _client
 
 
+def _call(request):
+    """Run one Gemini request, and name what went wrong if it did.
+
+    Adds no retry — the client above already retried what is worth
+    retrying. What it adds is classification: a provider exception comes
+    out as an LLMFailure with a kind the rest of Mentor can act on, and
+    anything it cannot classify comes out unchanged, because an error it
+    does not recognise is a bug and must not be disguised as the model
+    being busy.
+
+    A missing key is named as a configuration failure rather than left as
+    the RuntimeError get_client raises for it. get_client still runs
+    first, so the test suite's guard — which replaces it — is reached
+    before any key check, with or without a key in the environment.
+    """
+    try:
+        client = get_client()
+    except RuntimeError as exc:
+        if not settings.gemini_api_key:
+            raise LLMFailure("configuration", "GEMINI_API_KEY is not set") from exc
+        raise
+    try:
+        return request(client)
+    except LLMFailure:
+        raise
+    except Exception as exc:
+        failure = classify(exc)
+        if failure is None:
+            raise
+        raise failure from exc
+
+
 def generate_reply(prompt: str) -> str:
     """Send a single prompt to Gemini and return the text response."""
-    client = get_client()
-    response = client.models.generate_content(
-        model=settings.gemini_model,
-        contents=prompt,
+    response = _call(
+        lambda client: client.models.generate_content(
+            model=settings.gemini_model,
+            contents=prompt,
+        )
     )
     return response.text or ""
 
@@ -70,17 +114,25 @@ def generate_structured(
     instead of free-form text, so downstream agents can consume the result
     directly instead of re-parsing prose.
     """
-    client = get_client()
-    response = client.models.generate_content(
-        model=settings.gemini_model,
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            system_instruction=system_instruction,
-            response_mime_type="application/json",
-            response_schema=schema,
-        ),
+    response = _call(
+        lambda client: client.models.generate_content(
+            model=settings.gemini_model,
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                system_instruction=system_instruction,
+                response_mime_type="application/json",
+                response_schema=schema,
+            ),
+        )
     )
     parsed = response.parsed
     if parsed is None:
-        raise ValueError(f"Gemini did not return output matching {schema.__name__}")
+        # The call succeeded and returned nothing usable. Named as bad
+        # output rather than a generic ValueError, and nothing is
+        # manufactured in its place: a lesson Mentor invented because the
+        # model's JSON was empty would be worse than no lesson.
+        raise LLMFailure(
+            "invalid_output",
+            f"Gemini did not return output matching {schema.__name__}",
+        )
     return parsed

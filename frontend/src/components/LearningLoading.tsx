@@ -1,60 +1,76 @@
 import { useEffect, useState } from "react";
+import { isSlow, loadingNote } from "../lib/navigation";
 
 /**
  * Something honest to look at while /learn runs.
  *
- * Building a session takes several model calls, so a bare spinner would
- * leave the learner staring at nothing. These lines advance on a timer:
- * they describe what Mentor is doing, but they are NOT progress events
- * from the backend, which reports nothing until the whole session is
- * ready. The last line therefore stays active until the response lands.
+ * The backend reports nothing until the whole lesson is ready — one
+ * request, several model calls, no progress events. So this screen does
+ * not pretend otherwise. It used to tick stages off on a five-second
+ * timer, which showed "Writing the explanation" as done whether or not
+ * anything had been written; now the stages are a description of what
+ * Mentor does, with nothing marked complete, and the only thing that
+ * moves is a clock that is actually true.
+ *
+ * Model calls are slow and sometimes very slow, so the screen says so
+ * once a wait becomes unusual, and there is always a way out: cancelling
+ * abandons the request, and its result is ignored if it ever arrives.
  */
 
 const STAGES = [
-  "Understanding your request",
-  "Writing the explanation",
-  "Preparing your learning path",
-  "Building a visual explanation",
-  "Writing your questions",
+  "Working out which concept you're asking about",
+  "Writing an explanation and planning how to teach it",
+  "Designing the visual lesson",
+  "Writing questions to check your understanding",
 ];
 
-const STAGE_MS = 5200;
+interface Props {
+  onCancel: () => void;
+}
 
-export function LearningLoading() {
-  const [reached, setReached] = useState(0);
+export function LearningLoading({ onCancel }: Props) {
+  const [elapsed, setElapsed] = useState(0);
 
   useEffect(() => {
-    if (reached >= STAGES.length - 1) return;
-    const timer = window.setTimeout(
-      () => setReached((current) => current + 1),
-      STAGE_MS,
-    );
-    return () => window.clearTimeout(timer);
-  }, [reached]);
+    const started = Date.now();
+    const timer = window.setInterval(() => {
+      setElapsed(Math.floor((Date.now() - started) / 1000));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  const slow = isSlow(elapsed);
 
   return (
     <div className="loading appear">
       <div>
-        <p className="eyebrow">Preparing your session</p>
+        <p className="eyebrow">Preparing your lesson</p>
         <h2>Mentor is putting this together</h2>
       </div>
 
-      <div className="loading-steps">
-        {STAGES.map((stage, index) => (
-          <div
-            key={stage}
-            className="loading-step"
-            data-state={
-              index < reached ? "done" : index === reached ? "active" : "waiting"
-            }
-          >
-            <span className="dot" />
-            <span>{stage}</span>
-          </div>
-        ))}
+      <div className="loading-indeterminate" aria-hidden="true">
+        <span />
       </div>
 
-      <p className="hint">This usually takes under a minute.</p>
+      <div>
+        <p className="loading-heading">What Mentor is doing</p>
+        <ul className="loading-list">
+          {STAGES.map((stage) => (
+            <li key={stage}>{stage}</li>
+          ))}
+        </ul>
+      </div>
+
+      <p className="hint" role="status" aria-live="polite">
+        {loadingNote(elapsed)}
+      </p>
+
+      <div className="loading-actions">
+        <button type="button" className="btn btn-secondary" onClick={onCancel}>
+          {slow ? "Stop waiting and go back" : "Cancel"}
+        </button>
+        <span className="hint loading-clock">{elapsed}s</span>
+      </div>
     </div>
   );
 }

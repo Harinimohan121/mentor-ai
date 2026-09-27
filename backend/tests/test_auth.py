@@ -558,7 +558,15 @@ def test_a_failure_inside_a_route_says_nothing_about_the_inside():
 
     assert response.status_code == 500
     body = response.text
-    assert response.json()["detail"] == main.INTERNAL_FAILURE
+    # The detail is now Mentor's failure contract rather than a bare
+    # string, so a client can tell a database fault from a model timeout.
+    # What it says is still one fixed sentence.
+    detail = response.json()["detail"]
+    assert detail == {
+        "code": "INTERNAL",
+        "message": main.INTERNAL_FAILURE,
+        "retryable": True,
+    }
     for leak in ["INSERT INTO", "payload", "correct_option_id", "s3cr3t",
                  "assessments", "ProgrammingError", "relation does not exist"]:
         assert leak not in body, f"a 500 leaked {leak!r}"

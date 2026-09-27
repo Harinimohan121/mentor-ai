@@ -1039,6 +1039,74 @@ def test_two_simultaneous_submissions_record_one_attempt():
         remove(learner_id)
 
 
+def test_a_learn_that_fails_upstream_leaves_no_rows_behind():
+    """Against real PostgreSQL: a Gemini timeout costs nothing but time.
+
+    The assessment call is made to time out exactly as the live 504 did.
+    What may exist afterwards is an empty learner row — requesting a
+    lesson creates the profile, and an empty profile is not evidence of
+    anything. What must not exist is an assessment, a video job, progress
+    or history for a lesson the learner never received.
+    """
+    import sqlalchemy as sa
+
+    import test_reliability as harness
+    from app.db.models import (
+        AssessmentRow,
+        ConceptProgressRow,
+        LearningHistoryRow,
+        VideoJobRow,
+    )
+    from app.db.session import current_session
+    from app.models.video import LessonVideo
+    from app.orchestration import orchestrator
+    from app.services import lesson_video, video_jobs
+    from app.services.llm_errors import LLMFailure
+    from app.services.video_storage import video_id_for
+
+    learner_id = new_learner()
+    harness.install_stubs()
+    # The real job runner and the real ownership write, with only the
+    # encode replaced — so a job, if one were requested, would really
+    # reach the video_jobs table.
+    orchestrator.request_lesson_video = lesson_video.request_lesson_video
+    runner = video_jobs.use_jobs(video_jobs.InlineVideoJobs())
+    real_build = lesson_video.build_lesson_video
+    lesson_video.build_lesson_video = lambda built, config=None: LessonVideo(
+        job_id=video_id_for(built), status="ready",
+        video_url=f"/videos/{video_id_for(built)}.mp4")
+
+    def timed_out(*args, **kwargs):
+        raise LLMFailure("temporary", "the model did not answer in time", 504)
+
+    orchestrator.create_assessment = timed_out
+    try:
+        try:
+            orchestrator.build_learning_session(learner_id, "binary search")
+        except LLMFailure:
+            pass
+        else:
+            raise AssertionError("the timeout did not fail /learn")
+
+        with scope():
+            session = current_session()
+            user = uuid.UUID(learner_id)
+
+            def count(model):
+                return session.scalar(
+                    sa.select(sa.func.count()).select_from(model)
+                    .where(model.user_id == user))
+
+            assert count(AssessmentRow) == 0, "an assessment was stored"
+            assert count(VideoJobRow) == 0, "a video job was recorded"
+            assert count(ConceptProgressRow) == 0, "progress was recorded"
+            assert count(LearningHistoryRow) == 0, "history was recorded"
+    finally:
+        lesson_video.build_lesson_video = real_build
+        video_jobs.use_jobs(runner)
+        remove(learner_id)
+
+
 # --------------------------------------------------------------------------
 # the guard itself
 # --------------------------------------------------------------------------

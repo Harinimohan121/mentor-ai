@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   MentorApiError,
   correlationId,
@@ -28,10 +28,13 @@ import { NextLessonView } from "./components/NextLessonView";
 import { VideoLessonView } from "./components/VideoLessonView";
 import { useLessonVideo } from "./components/useLessonVideo";
 import { VisualExplanationView } from "./components/VisualExplanationView";
-import { showsHome } from "./lib/navigation";
+import { describeLearnFailure, isCancellation } from "./lib/failures";
+import type { FailureView } from "./lib/failures";
+import { LEARN_TIMEOUT_MS, showsHome } from "./lib/navigation";
 import type { Phase } from "./lib/navigation";
 import { nextLessonView } from "./lib/nextLesson";
 import { displayName, phaseFor, userId } from "./lib/session";
+import { RequestGate, guarded } from "./lib/requests";
 import { buildAnswers } from "./lib/submission";
 import type { Session } from "./lib/supabase";
 import {
@@ -75,8 +78,8 @@ import {
 /** How a failed /learn/respond should be offered back to the learner. */
 interface SubmitFailure {
   message: string;
-  /** False when retrying cannot work: a dead session, or a lost assessment. */
-  retryable: boolean;
+  /** What, if anything, the learner can do about it. */
+  action: "retry" | "restart" | "none";
 }
 
 export default function App() {
@@ -108,7 +111,14 @@ export default function App() {
   const [outcome, setOutcome] = useState<AdaptationOutcome | null>(null);
   const [showingNext, setShowingNext] = useState(false);
 
-  const [startError, setStartError] = useState<string | null>(null);
+  const [startError, setStartError] = useState<FailureView | null>(null);
+
+  // One gate per kind of request. Only the most recent request through a
+  // gate may change the screen; going Home cancels both, so a lesson or
+  // a marked assessment that arrives after the learner has left is
+  // dropped rather than resurrected over whatever they are doing now.
+  const learnGate = useRef(new RequestGate());
+  const submitGate = useRef(new RequestGate());
   const [submitError, setSubmitError] = useState<SubmitFailure | null>(null);
   const [lastCorrelation, setLastCorrelation] = useState<string | null>(null);
 
@@ -137,6 +147,9 @@ export default function App() {
   }, []);
 
   function clearSession() {
+    // Anything still in flight belongs to the lesson being cleared.
+    submitGate.current.cancel();
+    setSubmitting(false);
     setLesson(null);
     setOutcome(null);
     setAnswers({});
@@ -148,28 +161,39 @@ export default function App() {
   }
 
   async function handleStart(prompt: string) {
+    // One lesson at a time. A second click before the screen has changed
+    // would otherwise start a second pipeline of model calls — twice the
+    // quota for a lesson nobody would see.
+    if (learnGate.current.pending) return;
+
     setRequest(prompt);
     setStartError(null);
     clearSession();
     setPhase("loading");
 
-    try {
-      // The prompt goes as typed. No parsing, no concept detection, and
-      // no identity: the access token says who is asking.
-      const next = await startLearning(prompt);
-      setLastCorrelation(correlationId());
-      setLesson(next);
+    // The prompt goes as typed. No parsing, no concept detection, and no
+    // identity: the access token says who is asking.
+    const result = await guarded(
+      learnGate.current,
+      (signal) => startLearning(prompt, signal),
+      LEARN_TIMEOUT_MS,
+    );
+
+    // The learner went Home or asked something else while this ran.
+    // Nothing here may touch the screen — not the lesson, not the error,
+    // not the phase.
+    if (result.status === "stale") return;
+
+    setLastCorrelation(correlationId());
+    if (result.status === "ok") {
+      setLesson(result.value);
       setPhase("session");
       setHasLearnedBefore(true);
-    } catch (caught) {
-      setLastCorrelation(correlationId());
-      setStartError(
-        caught instanceof MentorApiError
-          ? caught.message
-          : "Something went wrong starting this session. Please try again.",
-      );
-      setPhase("input");
+      return;
     }
+    if (isCancellation(result.error)) return;
+    setStartError(describeLearnFailure(result.error));
+    setPhase("input");
   }
 
   async function handleSubmitAssessment() {
@@ -181,30 +205,40 @@ export default function App() {
     setSubmitting(true);
     setSubmitError(null);
 
-    try {
-      // The session objects go back exactly as they arrived; the
-      // assessment goes back as the handle it was given, because its
-      // answer key never came to the browser. Every answer travels in
-      // this one request: one sitting is one learning attempt.
-      const next = await submitAssessment({
-        concept: lesson.concept,
-        plan: lesson.plan,
-        visual_explanation: lesson.visual_explanation,
-        submission: {
-          assessment_id: lesson.assessment.assessment_id,
-          answers: buildAnswers(lesson.assessment, answers),
+    // The session objects go back exactly as they arrived; the
+    // assessment goes back as the handle it was given, because its answer
+    // key never came to the browser. Every answer travels in this one
+    // request: one sitting is one learning attempt.
+    //
+    // Through a gate, like /learn. Grading makes two model calls, and a
+    // learner who goes Home and starts another concept meanwhile must not
+    // have this result attached to the NEW lesson when it lands.
+    const result = await guarded(submitGate.current, (signal) =>
+      submitAssessment(
+        {
+          concept: lesson.concept,
+          plan: lesson.plan,
+          visual_explanation: lesson.visual_explanation,
+          submission: {
+            assessment_id: lesson.assessment.assessment_id,
+            answers: buildAnswers(lesson.assessment, answers),
+          },
         },
-      });
-      setLastCorrelation(correlationId());
-      setOutcome(next);
+        signal,
+      ),
+    );
+    if (result.status === "stale") return;
+
+    setSubmitting(false);
+    setLastCorrelation(correlationId());
+    if (result.status === "ok") {
+      setOutcome(result.value);
       setShowingNext(false);
       setInteractiveNext(false);
-    } catch (caught) {
-      setLastCorrelation(correlationId());
-      setSubmitError(describeSubmitFailure(caught));
-    } finally {
-      setSubmitting(false);
+      return;
     }
+    if (isCancellation(result.error)) return;
+    setSubmitError(describeSubmitFailure(result.error));
   }
 
   /**
@@ -218,6 +252,10 @@ export default function App() {
    * duplicated by going home.
    */
   function handleHome() {
+    // Abandon a lesson still being prepared. Its fetch is aborted and its
+    // result, if the server finishes it anyway, is ignored — so going
+    // Home is never undone by a response arriving afterwards.
+    learnGate.current.cancel();
     handleLearnSomethingElse();
     window.scrollTo({ top: 0 });
   }
@@ -237,6 +275,7 @@ export default function App() {
   async function handleSignOut() {
     // Clear what is on screen before the session goes, so a stale lesson
     // cannot be left rendered behind the login form.
+    learnGate.current.cancel();
     clearSession();
     setPhase("input");
     setRequest("");
@@ -287,16 +326,22 @@ export default function App() {
       onSignOut={handleSignOut}
       onHome={showsHome(phase) ? handleHome : undefined}
     >
-      {phase === "loading" && <LearningLoading />}
+      {phase === "loading" && <LearningLoading onCancel={handleHome} />}
 
       {phase === "input" && (
         <>
           {startError && (
             <div style={{ marginBottom: 24 }}>
               <ErrorState
-                title="Mentor couldn't start"
-                message={startError}
-                onRetry={request.trim() ? handleTryConceptAgain : undefined}
+                title={startError.title}
+                message={startError.message}
+                // Offered only when pressing it could work. A quota or
+                // configuration failure shows its message and no button.
+                onRetry={
+                  startError.retry && request.trim()
+                    ? handleTryConceptAgain
+                    : undefined
+                }
                 retryLabel="Try that request again"
               />
             </div>
@@ -378,12 +423,14 @@ export default function App() {
                 title="Mentor couldn't mark your answers"
                 message={submitError.message}
                 onRetry={
-                  submitError.retryable
+                  submitError.action === "retry"
                     ? handleSubmitAssessment
-                    : handleTryConceptAgain
+                    : submitError.action === "restart"
+                      ? handleTryConceptAgain
+                      : undefined
                 }
                 retryLabel={
-                  submitError.retryable
+                  submitError.action === "retry"
                     ? "Try marking again"
                     : "Start this concept again"
                 }
@@ -465,7 +512,7 @@ export default function App() {
  */
 function describeSubmitFailure(caught: unknown): SubmitFailure {
   if (caught instanceof MentorApiError && caught.unauthenticated) {
-    return { message: caught.message, retryable: false };
+    return { message: caught.message, action: "none" };
   }
 
   if (caught instanceof MentorApiError && caught.status === 404) {
@@ -474,17 +521,26 @@ function describeSubmitFailure(caught: unknown): SubmitFailure {
         "This assessment is no longer available on the server, which " +
         "usually means it restarted. Your answers weren't recorded — you " +
         "can start this concept again.",
-      retryable: false,
+      action: "restart",
     };
   }
 
+  // The backend said retrying will not help — an exhausted quota, a
+  // missing key, a malformed submission. Nothing is offered, because a
+  // button would only produce the same failure again. Grading happens
+  // before anything is recorded, so the answers are safe to resubmit
+  // later: nothing was counted.
+  if (caught instanceof MentorApiError && caught.retryable === false) {
+    return { message: caught.message, action: "none" };
+  }
+
   if (caught instanceof MentorApiError) {
-    return { message: caught.message, retryable: true };
+    return { message: caught.message, action: "retry" };
   }
 
   return {
     message: "Something went wrong marking your answers. Please try again.",
-    retryable: true,
+    action: "retry",
   };
 }
 

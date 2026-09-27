@@ -169,6 +169,17 @@ def _history_block(concept_context: ConceptLearningContext) -> str:
     return block
 
 
+class AdaptationDecisionInvalid(ValueError):
+    """The decision contradicts the evidence it was supposed to follow.
+
+    A ValueError subclass, so anything that already caught ValueError
+    here still does. Named so the API can tell "the model returned a
+    decision that broke the rules" apart from a genuine programming
+    error, and answer the first with a retryable invalid-output failure
+    instead of an unexplained 500.
+    """
+
+
 def _validate_decision(
     decision: AdaptationDecision, result: AssessmentResult
 ) -> None:
@@ -188,7 +199,7 @@ def _validate_decision(
         "move_to_next",
         "increase_difficulty",
     ):
-        raise ValueError(
+        raise AdaptationDecisionInvalid(
             f"adaptation chose {decision.action!r} for an answer graded "
             "'struggling' — a learner who has just failed to demonstrate "
             "the idea cannot be advanced or given harder material"
@@ -199,7 +210,7 @@ def _validate_decision(
         and not result.misconceptions
         and decision.action == "re_explain"
     ):
-        raise ValueError(
+        raise AdaptationDecisionInvalid(
             "adaptation chose 're_explain' for an answer graded 'mastered' "
             "with no misconception revealed — there is nothing in this "
             "answer to re-teach"

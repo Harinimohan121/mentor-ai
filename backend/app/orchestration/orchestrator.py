@@ -136,14 +136,6 @@ def build_learning_session(learner_id: str, prompt: str) -> LearningSession:
     event(observability.LESSON_GENERATED, concept_id=concept.concept_id,
           scenes=len(visual_lesson.scenes))
 
-    # The lesson is already written, so the video is made from it rather
-    # than by asking anything to generate one. This never raises: a
-    # lesson whose video fails is still a lesson, and the learner gets
-    # the explanation, the frames and the assessment regardless.
-    video = request_lesson_video(visual_lesson, learner_id=learner_id)
-    event(observability.VIDEO_JOB_CREATED, job_id=video.job_id,
-          status=video.status)
-
     # Deliberately the projection, not the lesson. The assessment prompt
     # already carries the concept, the plan and the written explanation;
     # adding the full scene graph would multiply its size for questions
@@ -162,6 +154,24 @@ def build_learning_session(learner_id: str, prompt: str) -> LearningSession:
         assessment_id = store_assessment(
             learner_id, concept.concept_id, assessment
         )
+
+    # The video is requested LAST, after every model call has succeeded.
+    #
+    # It used to be requested as soon as the lesson was written, before
+    # the assessment was generated. A render starting early bought the
+    # video a few seconds' head start — and meant that when the
+    # assessment call failed, /learn returned an error while a render ran
+    # on for a lesson nobody would ever see, with an owned job row whose
+    # id had been handed to no one. A request that fails now leaves no
+    # job behind; the cost is that the render begins after the assessment
+    # rather than before it.
+    #
+    # The lesson is already written, so the video is made from it rather
+    # than by asking anything to generate one. This never raises: a
+    # lesson whose video fails is still a lesson.
+    video = request_lesson_video(visual_lesson, learner_id=learner_id)
+    event(observability.VIDEO_JOB_CREATED, job_id=video.job_id,
+          status=video.status)
     event(observability.LEARNING_REQUEST_COMPLETED,
           concept_id=concept.concept_id, **timings.as_fields())
 

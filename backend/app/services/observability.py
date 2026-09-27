@@ -46,6 +46,7 @@ LEARNER_UPDATED = "LEARNER_UPDATED"
 ADAPTATION_DECIDED = "ADAPTATION_DECIDED"
 NEXT_LESSON_GENERATED = "NEXT_LESSON_GENERATED"
 NEXT_LESSON_UNAVAILABLE = "NEXT_LESSON_UNAVAILABLE"
+LLM_UNAVAILABLE = "LLM_UNAVAILABLE"
 
 # Field names that must never be logged, whatever a caller passes. A
 # blunt instrument on purpose: it is easier to keep a deny-list honest

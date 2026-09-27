@@ -51,12 +51,29 @@ const BASE_URL = (
 export class MentorApiError extends Error {
   readonly detail: string | undefined;
   readonly status: number | null;
+  /**
+   * The backend's failure code — UPSTREAM_TEMPORARY, UPSTREAM_QUOTA and
+   * so on — or null when there was none: a transport failure, an
+   * aborted request, or an older error shape. Mentor's own vocabulary,
+   * never the model provider's.
+   */
+  readonly code: FailureCode | null;
+  /** Whether the backend says sending the same request again could work. */
+  readonly retryable: boolean | null;
 
-  constructor(message: string, status: number | null, detail?: string) {
+  constructor(
+    message: string,
+    status: number | null,
+    detail?: string,
+    code: FailureCode | null = null,
+    retryable: boolean | null = null,
+  ) {
     super(message);
     this.name = "MentorApiError";
     this.status = status;
     this.detail = detail;
+    this.code = code;
+    this.retryable = retryable;
   }
 
   /** True when the server was never reached: down, DNS, CORS, offline. */
@@ -68,6 +85,50 @@ export class MentorApiError extends Error {
   get unauthenticated(): boolean {
     return this.status === 401;
   }
+}
+
+/** The codes the backend's failure contract can carry. */
+export type FailureCode =
+  | "UPSTREAM_TEMPORARY"
+  | "UPSTREAM_QUOTA"
+  | "UPSTREAM_INVALID_OUTPUT"
+  | "CONFIGURATION"
+  | "INVALID_REQUEST"
+  | "INTERNAL"
+  | "CANCELLED"
+  | "TIMED_OUT";
+
+interface FailureBody {
+  code: FailureCode;
+  message: string;
+  retryable: boolean;
+}
+
+/**
+ * The backend's structured failure, if the body carries one.
+ *
+ * `{"detail": {"code", "message", "retryable"}}`. Anything else — a 401's
+ * plain string, an older error, HTML from a proxy — yields null and is
+ * handled by status alone. The message in the body is the backend's own
+ * fixed sentence, written to be shown, so it is safe to display; the raw
+ * text of anything else never is.
+ */
+export function readFailure(raw: string): FailureBody | null {
+  try {
+    const detail = (JSON.parse(raw) as { detail?: unknown }).detail;
+    if (
+      detail &&
+      typeof detail === "object" &&
+      typeof (detail as FailureBody).code === "string" &&
+      typeof (detail as FailureBody).message === "string" &&
+      typeof (detail as FailureBody).retryable === "boolean"
+    ) {
+      return detail as FailureBody;
+    }
+  } catch {
+    // Not JSON, or not ours.
+  }
+  return null;
 }
 
 /**
@@ -142,6 +203,7 @@ async function post<TRequest, TResponse>(
   path: string,
   body: TRequest,
   failureMessage: string,
+  signal?: AbortSignal,
 ): Promise<TResponse> {
   let response: Response;
 
@@ -150,8 +212,21 @@ async function post<TRequest, TResponse>(
       method: "POST",
       headers: await authorized({ "Content-Type": "application/json" }),
       body: JSON.stringify(body),
+      signal,
     });
   } catch (cause) {
+    // Aborted on purpose — the learner went Home, or the wait ran out.
+    // Not a connection problem, and not reported as one.
+    if (signal?.aborted) {
+      const timedOut = signal.reason === TIMED_OUT_REASON;
+      throw new MentorApiError(
+        timedOut ? TIMED_OUT_MESSAGE : "Request cancelled.",
+        null,
+        undefined,
+        timedOut ? "TIMED_OUT" : "CANCELLED",
+        timedOut,
+      );
+    }
     // fetch only rejects for transport problems: server down, DNS, CORS.
     console.error(`Mentor API unreachable at ${BASE_URL}${path}`, cause);
     throw new MentorApiError(
@@ -169,10 +244,15 @@ async function post<TRequest, TResponse>(
     // rather than the screen.
     const detail = await response.text().catch(() => "");
     console.error(`Mentor API ${response.status} on ${path}`, detail);
+    const failure = response.status === 401 ? null : readFailure(detail);
     throw new MentorApiError(
-      response.status === 401 ? SIGNED_OUT : failureMessage,
+      response.status === 401
+        ? SIGNED_OUT
+        : failure?.message ?? failureMessage,
       response.status,
       detail,
+      failure?.code ?? null,
+      failure?.retryable ?? null,
     );
   }
 
@@ -195,12 +275,22 @@ async function post<TRequest, TResponse>(
  * concept it is about — the Concept Analysis Agent does — and it does
  * not decide whose session this is either: that comes from the token.
  */
-export function startLearning(prompt: string): Promise<LearningSession> {
+/** Marks an abort that happened because the wait ran out. */
+export const TIMED_OUT_REASON = "mentor:timed-out";
+
+export const TIMED_OUT_MESSAGE =
+  "Mentor is taking much longer than usual to prepare this lesson. Please try again.";
+
+export function startLearning(
+  prompt: string,
+  signal?: AbortSignal,
+): Promise<LearningSession> {
   const request: LearnRequest = { prompt };
   return post<LearnRequest, LearningSession>(
     "/learn",
     request,
     "We couldn't create this learning session. Please try again.",
+    signal,
   );
 }
 
@@ -221,11 +311,13 @@ export function startLearning(prompt: string): Promise<LearningSession> {
  */
 export function submitAssessment(
   request: RespondRequest,
+  signal?: AbortSignal,
 ): Promise<AdaptationOutcome> {
   return post<RespondRequest, AdaptationOutcome>(
     "/learn/respond",
     request,
     "We couldn't evaluate your answers. Please try again.",
+    signal,
   );
 }
 

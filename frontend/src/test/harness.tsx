@@ -20,7 +20,7 @@ import type { ReactElement } from "react";
 
 import type { AdaptationOutcome, ConceptAnalysis, LessonVideo } from "../api/types";
 import { AdaptationView } from "../components/AdaptationView";
-import { AppShell } from "../components/AppShell";
+import { AppShell, ErrorState } from "../components/AppShell";
 import { AssessmentResultView } from "../components/AssessmentResultView";
 import { AssessmentView } from "../components/AssessmentView";
 import {
@@ -30,6 +30,7 @@ import {
 } from "../components/AuthScreen";
 import { ConceptExplanationView } from "../components/ConceptExplanationView";
 import { LearningJourney } from "../components/LearningJourney";
+import { LearningLoading } from "../components/LearningLoading";
 import { LearningPlanView } from "../components/LearningPlanView";
 import { NextLessonView } from "../components/NextLessonView";
 import { VideoLessonView } from "../components/VideoLessonView";
@@ -152,5 +153,24 @@ export function renderShellWithHome(
         <p>the question box</p>
       )}
     </AppShell>,
+  );
+}
+
+export function renderLoading(): string {
+  return html(<LearningLoading onCancel={() => {}} />);
+}
+
+export function renderStartError(
+  title: string,
+  message: string,
+  withRetry: boolean,
+): string {
+  return html(
+    <ErrorState
+      title={title}
+      message={message}
+      onRetry={withRetry ? () => {} : undefined}
+      retryLabel="Try that request again"
+    />,
   );
 }

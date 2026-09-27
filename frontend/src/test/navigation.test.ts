@@ -35,10 +35,14 @@ test("Home is not offered on the question box, which is home", () => {
   assert.equal(showsHome("input"), false);
 });
 
-test("Home is not offered while a lesson is being built", () => {
-  // Leaving then would let the in-flight /learn response land afterwards
-  // and pull the learner back into the lesson they walked away from.
-  assert.equal(showsHome("loading"), false);
+test("Home is offered while a lesson is being built", () => {
+  // It used to be hidden here: leaving then would have let the in-flight
+  // /learn response land afterwards and pull the learner back into the
+  // lesson they walked away from. Requests now pass through a gate that
+  // drops any result arriving after the learner has left (tested in
+  // reliability.test.ts), so there is no longer a reason to trap anyone
+  // on a loading screen that can run for minutes when the model is slow.
+  assert.equal(showsHome("loading"), true);
 });
 
 // ------------------------------------------------------------- what
