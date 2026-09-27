@@ -1,8 +1,9 @@
 import type { ReactNode } from "react";
 
 /**
- * The frame every screen sits in. No navigation: there is one thing to
- * do here, and a menu would only get between the learner and it.
+ * The frame every screen sits in. No menu: there is one thing to do
+ * here, and a menu would only get between the learner and it. There is
+ * one way back — Home — offered only while a lesson is on screen.
  *
  * The signed-in learner is named by email, which is what they typed and
  * what they will recognise. Their user id is a UUID that means nothing
@@ -14,14 +15,32 @@ interface Props {
   /** The signed-in learner's email, or null when nobody is. */
   account: string | null;
   onSignOut?: () => void;
+  /**
+   * Back to the question box. Omitted where there is nowhere to go back
+   * from, so the control is absent rather than inert.
+   */
+  onHome?: () => void;
   children: ReactNode;
 }
 
-export function AppShell({ account, onSignOut, children }: Props) {
+export function AppShell({ account, onSignOut, onHome, children }: Props) {
   return (
     <div className="shell">
       <header className="topbar">
         <div className="brand">
+          {onHome && (
+            // In the header rather than beside the player, so it is
+            // always in the same place and can never sit on top of the
+            // video's own controls.
+            <button
+              type="button"
+              className="home-btn"
+              onClick={onHome}
+              aria-label="Home — ask Mentor something new"
+            >
+              <span aria-hidden="true">←</span> Home
+            </button>
+          )}
           <span className="brand-mark">MENTOR</span>
           <span className="brand-sub">Adaptive Visual Learning</span>
         </div>

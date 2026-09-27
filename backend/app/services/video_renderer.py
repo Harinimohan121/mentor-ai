@@ -60,20 +60,43 @@ class RenderError(RuntimeError):
 # palette and type
 # --------------------------------------------------------------------------
 
-# The frontend's dark tokens, so a rendered video and the interactive
-# view look like the same product. Hard-coded on purpose: a lesson cannot
+# A white, print-like palette. Hard-coded on purpose: a lesson cannot
 # choose a colour, and there is no field through which it could try.
-BACKGROUND = (10, 12, 15)
-SURFACE = (23, 27, 33)
-BORDER = (48, 56, 68)
-TEXT = (231, 234, 238)
-TEXT_MUTED = (148, 158, 171)
-TEXT_FAINT = (104, 114, 127)
-ACCENT = (109, 124, 247)
-ACCENT_SOFT = (28, 33, 64)
-ACCENT_BRIGHT = (130, 144, 255)
-OK = (70, 181, 135)
-OK_SOFT = (16, 42, 34)
+#
+# The video used to render on the frontend's dark tokens so the two
+# looked like one product. White is the better choice for the artifact
+# itself: a lesson video is watched in a lit room, embedded in a page,
+# and often on a projector, where a dark frame loses most of its
+# contrast. The interactive view stays dark; they are different surfaces.
+#
+# Every pair below is checked for contrast by a test rather than by eye.
+# Nothing here is decorative — there are no gradients and no colour is
+# chosen per element, because a state has to mean the same thing in
+# every scene of every lesson.
+BACKGROUND = (255, 255, 255)
+SURFACE = (244, 246, 249)
+BORDER = (150, 160, 176)
+RULE = (218, 223, 231)
+TEXT = (17, 22, 31)
+TEXT_MUTED = (74, 84, 100)
+# Dark enough for 4.5:1 on the muted fill — the first pass at this
+# palette measured 3.8, which a test caught. Still clearly lighter
+# than TEXT_MUTED, so a muted element still reads as the quiet one.
+TEXT_FAINT = (100, 110, 126)
+
+# The accent is darkened from the interface's indigo: #6D7CF7 reads well
+# on near-black and washes out on white.
+ACCENT = (58, 72, 204)
+ACCENT_SOFT = (232, 235, 253)
+ACCENT_BRIGHT = (44, 56, 176)
+OK = (20, 122, 85)
+OK_SOFT = (226, 244, 236)
+
+# A muted element has to stay visible on white, where the old treatment
+# — background-coloured fill at 42% — became invisible rather than
+# de-emphasised.
+MUTED_FILL = (247, 248, 250)
+MUTED_BORDER = (186, 194, 207)
 
 
 @dataclass(frozen=True)
@@ -92,10 +115,15 @@ class StateStyle:
 # these say how strongly to draw something, not what it means, because
 # what it means belongs to the caption and the narration.
 STATE_STYLES: dict[str, StateStyle] = {
-    "default": StateStyle(SURFACE, BORDER, TEXT_MUTED, 1, 1.0, 0),
-    "highlighted": StateStyle(ACCENT_SOFT, ACCENT, TEXT, 2, 1.0, -6),
-    "active": StateStyle(OK_SOFT, OK, TEXT, 3, 1.0, -10),
-    "muted": StateStyle(BACKGROUND, BORDER, TEXT_FAINT, 1, 0.42, 0),
+    "default": StateStyle(SURFACE, BORDER, TEXT, 2, 1.0, 0),
+    "highlighted": StateStyle(ACCENT_SOFT, ACCENT, ACCENT_BRIGHT, 3, 1.0, -6),
+    "active": StateStyle(OK_SOFT, OK, OK, 4, 1.0, -10),
+    # Still drawn, still legible, plainly quieter. Opacity alone is what
+    # made this disappear on a white ground: a faint element on black is
+    # a grey shape, and on white it is nothing at all. The de-emphasis
+    # now comes from the fill and the border being close to the page,
+    # with the text still dark enough to read.
+    "muted": StateStyle(MUTED_FILL, MUTED_BORDER, TEXT_FAINT, 1, 0.85, 0),
 }
 
 # Tried in order; the bundled Pillow font is the guaranteed fallback so
@@ -140,6 +168,19 @@ def _resolve_font(
 
 def _font(size: int) -> ImageFont.FreeTypeFont:
     return _resolve_font(FONT_CANDIDATES, size, "sans")
+
+
+def measure_text(text: str, size: int) -> float:
+    """How wide `text` draws at `size`, in the face that will draw it.
+
+    Handed to the layout module, which cannot import a font engine and
+    therefore cannot answer this for itself. It is what makes the height
+    reserved for a block of prose the height that block actually needs —
+    before the fix for that, layout reserved a fixed row and the drawer
+    wrapped to however many lines the words wanted, straight over the
+    band underneath.
+    """
+    return _font(size).getlength(text)
 
 
 def _mono_font(size: int) -> ImageFont.FreeTypeFont:
@@ -243,57 +284,107 @@ def interpolate_style(
 # these and naming it there; nothing in the rendering loop changes.
 # --------------------------------------------------------------------------
 
+def _scaled(size: int, element, minimum: int = 11) -> int:
+    """A type size in proportion to the box it is going into.
+
+    A row of twenty cells is drawn small so that it fits the frame; type
+    at its full size in a small cell is type that overflows the cell.
+    The floor is the point below which shrinking stops helping.
+    """
+    return max(minimum, round(size * getattr(element, "scale", 1.0)))
+
+
 def _draw_array(draw, element, config, style, alpha, box):
     draw.rounded_rectangle(
         [box.x, box.y, box.right, box.bottom],
-        radius=8,
+        radius=max(3, round(8 * getattr(element, "scale", 1.0))),
         fill=_rgba(style.fill, alpha),
         outline=_rgba(style.border, alpha),
         width=style.border_width,
     )
-    font = _font(config.cell_size)
+    font = _font(_scaled(config.cell_size, element))
     _draw_centred(
-        draw, box, _fit_single_line(element.value, font, box.width - 12),
+        draw, box, _fit_single_line(element.value, font, box.width - 8),
         font, _rgba(style.text, alpha),
     )
 
 
 def _draw_text(draw, element, config, style, alpha, box):
-    font = _font(config.text_size)
-    lines = wrap_text(element.value, font, box.width)
-    line_height = config.text_size + 8
+    """A block of prose, drawn in the lines layout already measured.
+
+    The wrapped lines come from the placed element rather than being
+    computed again here, so the block is drawn in exactly the space that
+    was reserved for it. Recomputing was the bug: layout gave every text
+    element one 52-pixel row and this function wrapped to as many lines
+    as the words needed, so anything over one line was painted over the
+    band below it.
+    """
+    size = _scaled(config.text_size, element, 14)
+    font = _font(size)
+    lines = list(element.lines) or wrap_text(element.value, font, box.width)
+    if not lines:
+        return
+
+    line_height = max(16, round(config.text_line_height() * getattr(
+        element, "scale", 1.0)))
     start_y = box.center_y - (len(lines) - 1) * line_height // 2
     for index, line in enumerate(lines):
         draw.text(
-            (config.width // 2, start_y + index * line_height),
-            line, font=font, fill=_rgba(style.text, alpha), anchor="mm",
+            (box.center_x, start_y + index * line_height),
+            _fit_single_line(line, font, box.width),
+            font=font, fill=_rgba(style.text, alpha), anchor="mm",
         )
 
 
 def _draw_label(draw, element, config, style, alpha, box):
-    font = _font(config.attached_size)
+    font = _font(_scaled(config.attached_size, element, 10))
+    # The label's own colour, not its border's: on white a border grey
+    # light enough to frame a box is too light to read as words.
     _draw_centred(
         draw, box, _fit_single_line(element.value, font, box.width),
-        font, _rgba(style.border, alpha),
+        font, _rgba(TEXT_MUTED, alpha),
     )
-    if element.target_box is not None:
-        # A short tick joining the label to what it names, so the
-        # association survives a crowded row.
+    target = element.target_box
+    if target is None:
+        return
+
+    # A short tick joining the label to what it names, so the association
+    # survives a crowded row. Drawn along whichever axis the label
+    # actually sits on: a label beside a stack item used to get a
+    # vertical tick, which ran straight through its own text.
+    beside = box.x >= target.right or box.right <= target.x
+    if beside:
+        start_x, end_x = (
+            (target.right + 2, box.x - 2) if box.x >= target.right
+            else (box.right + 2, target.x - 2)
+        )
+        if end_x > start_x:
+            draw.line(
+                [(start_x, box.center_y), (end_x, box.center_y)],
+                fill=_rgba(style.border, alpha), width=2,
+            )
+    elif (
+        box.y - 2 > target.bottom + 2
+        # Only from the first row. A label stacked lower would draw its
+        # tick through the words of the annotation above it.
+        and box.y - target.bottom <= config.attachment_gap + 4
+    ):
         draw.line(
-            [
-                (box.center_x, box.y - config.attachment_gap + 4),
-                (box.center_x, box.y - 2),
-            ],
+            [(box.center_x, target.bottom + 2), (box.center_x, box.y - 2)],
             fill=_rgba(style.border, alpha), width=2,
         )
 
 
 def _draw_pointer(draw, element, config, style, alpha, box):
-    colour = _rgba(style.border, alpha)
-    tip_y = box.y - config.attachment_gap + 2
-    half = 9
-    # A triangle aimed up at the target, then the pointer's own text
-    # beneath it.
+    """A triangle aimed at the target, with the pointer's name beneath it."""
+    colour = _rgba(ACCENT, alpha)
+    # Anchored to the target rather than to a fixed gap, so it still
+    # meets what it points at when the row it hangs from has shrunk.
+    tip_y = (
+        element.target_box.bottom + 2 if element.target_box is not None
+        else box.y + 2
+    )
+    half = max(5, round(9 * getattr(element, "scale", 1.0)))
     draw.polygon(
         [
             (box.center_x, tip_y),
@@ -302,25 +393,27 @@ def _draw_pointer(draw, element, config, style, alpha, box):
         ],
         fill=colour,
     )
-    font = _font(config.attached_size)
+    font = _font(_scaled(config.attached_size, element, 10))
     draw.text(
-        (box.center_x, box.bottom - 6),
-        _fit_single_line(element.value, font, box.width + 24),
+        (box.center_x, box.bottom - 2),
+        # Fitted to the box rather than to the box plus a bonus: the
+        # bonus let a long name run over its neighbours.
+        _fit_single_line(element.value, font, box.width),
         font=font, fill=colour, anchor="ms",
     )
 
 
 def _draw_arrow(draw, element, config, style, alpha, box):
     """A shaft running up to the edge of the target, with a head on it."""
-    colour = _rgba(style.border, alpha)
+    colour = _rgba(ACCENT, alpha)
 
     if element.target_box is not None:
-        head_y = element.target_box.bottom + 5
+        head_y = element.target_box.bottom + 4
+        half = max(5, round(7 * getattr(element, "scale", 1.0)))
         draw.line(
-            [(box.center_x, box.y), (box.center_x, head_y + 8)],
+            [(box.center_x, box.y), (box.center_x, head_y + half + 2)],
             fill=colour, width=2,
         )
-        half = 7
         draw.polygon(
             [
                 (box.center_x, head_y),
@@ -330,10 +423,10 @@ def _draw_arrow(draw, element, config, style, alpha, box):
             fill=colour,
         )
 
-    font = _font(config.attached_size)
+    font = _font(_scaled(config.attached_size, element, 10))
     draw.text(
         (box.center_x, box.bottom),
-        _fit_single_line(element.value, font, box.width + 24),
+        _fit_single_line(element.value, font, box.width),
         font=font, fill=colour, anchor="ms",
     )
 
@@ -352,9 +445,9 @@ def _draw_node(draw, element, config, style, alpha, box):
         outline=_rgba(style.border, alpha),
         width=style.border_width,
     )
-    font = _font(config.node_size)
+    font = _font(_scaled(config.node_size, element))
     _draw_centred(
-        draw, box, _fit_single_line(element.value, font, box.width - 16),
+        draw, box, _fit_single_line(element.value, font, box.width - 10),
         font, _rgba(style.text, alpha),
     )
 
@@ -410,9 +503,9 @@ def _draw_stack(draw, element, config, style, alpha, box):
         outline=_rgba(style.border, alpha),
         width=style.border_width,
     )
-    font = _font(config.stack_size)
+    font = _font(_scaled(config.stack_size, element, 10))
     _draw_centred(
-        draw, box, _fit_single_line(element.value, font, box.width - 20),
+        draw, box, _fit_single_line(element.value, font, box.width - 12),
         font, _rgba(style.text, alpha),
     )
 
@@ -425,6 +518,7 @@ def _draw_code(draw, element, config, style, alpha, box):
     language the renderer was never told, and guessing wrong is worse
     than plain text.
     """
+    scale = getattr(element, "scale", 1.0)
     draw.rounded_rectangle(
         [box.x, box.y, box.right, box.bottom],
         radius=6,
@@ -433,15 +527,17 @@ def _draw_code(draw, element, config, style, alpha, box):
         width=style.border_width,
     )
 
-    font = _mono_font(config.code_size)
-    usable = box.width - 2 * config.code_padding
-    top = box.y + config.code_padding
+    font = _mono_font(_scaled(config.code_size, element, 10))
+    padding = max(6, round(config.code_padding * scale))
+    line_height = max(14, round(config.code_line_height * scale))
+    usable = box.width - 2 * padding
+    top = box.y + padding
 
     for index, line in enumerate(code_lines(element.value, config)):
         draw.text(
-            (box.x + config.code_padding, top + index * config.code_line_height),
+            (box.x + padding, top + index * line_height),
             _fit_single_line(line, font, usable),
-            font=font, fill=_rgba(style.text, alpha), anchor="la",
+            font=font, fill=_rgba(TEXT, alpha), anchor="la",
         )
 
 
@@ -455,14 +551,14 @@ def _draw_group(draw, element, config, style, alpha, box):
         [box.x, box.y, box.right, box.bottom],
         radius=10,
         fill=None,
-        outline=_rgba(style.border, alpha * 0.8),
+        outline=_rgba(style.border, alpha),
         width=max(1, style.border_width),
     )
     font = _font(config.group_size)
     draw.text(
         (box.x + 12, box.y + 6),
         _fit_single_line(element.value, font, box.width - 24),
-        font=font, fill=_rgba(style.border, alpha), anchor="la",
+        font=font, fill=_rgba(TEXT_MUTED, alpha), anchor="la",
     )
 
 
@@ -530,7 +626,7 @@ def _draw_chrome(
     rule_y = config.stage_bottom()
     draw.line(
         [(config.margin, rule_y), (config.width - config.margin, rule_y)],
-        fill=(35, 41, 50), width=1,
+        fill=RULE, width=1,
     )
 
 
@@ -552,9 +648,22 @@ def _draw_caption(
         return
 
     size = config.caption_key_size if emphasis == "key" else config.caption_size
-    font = _font(size)
     max_width = config.width - 2 * config.margin
+
+    # Shrink until the wrapped block fits the band. A caption is one
+    # sentence by contract, so this rarely does anything — but "rarely"
+    # is not "never", and the alternative is a line of teaching text
+    # drawn off the bottom of the frame.
+    font = _font(size)
     lines = wrap_text(caption, font, max_width)
+    while (
+        size > 18
+        and len(lines) * (size + 10) > config.caption_band_height - 16
+    ):
+        size -= 2
+        font = _font(size)
+        lines = wrap_text(caption, font, max_width)
+
     if not lines:
         return
 
@@ -563,6 +672,7 @@ def _draw_caption(
 
     line_height = size + 10
     band_top = config.stage_bottom()
+
     block_height = len(lines) * line_height
     start_y = band_top + (config.caption_band_height - block_height) // 2 + line_height // 2
 
@@ -735,7 +845,9 @@ def iter_frames(
     The frames themselves stay lazy, so a long lesson never holds more
     than one in memory.
     """
-    layouts = layout_lesson(lesson, config)
+    # Measured with the font the frames will really be drawn in, so the
+    # room reserved for a block of prose is the room it needs.
+    layouts = layout_lesson(lesson, config, measure_text)
     timeline = build_timeline(lesson, config, narration_seconds)
     return _generate_frames(lesson.title, layouts, timeline, config)
 

@@ -1954,9 +1954,38 @@ section + section {
   white-space: nowrap;
 }
 
+/* ---------- home ---------- */
+
+/* Quiet by default, clearly a control on hover and focus. It lives in
+   the header, never over the player. */
+.home-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-right: 6px;
+  padding: 5px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--text-muted);
+  font-size: 0.8rem;
+  font-weight: 550;
+  cursor: pointer;
+  transition: color 0.15s ease, border-color 0.15s ease, background 0.15s ease;
+}
+
+.home-btn:hover {
+  color: var(--text);
+  border-color: var(--border-strong);
+  background: var(--surface-2);
+}
+
 /* ---------- responsive ---------- */
 
 @media (max-width: 640px) {
+  .home-btn {
+    padding: 4px 8px;
+  }
   .auth {
     margin-top: 4vh;
   }

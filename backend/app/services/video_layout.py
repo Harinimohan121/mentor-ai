@@ -98,19 +98,52 @@ class VideoRenderConfig:
     node_diameter: int = 76
     node_gap: int = 46
 
-    stack_item_width: int = 168
+    # Wide enough for a call frame like 'search(lo=3, hi=7)'. There is
+    # plenty of unused width beside a centred pile, and a value cut to
+    # 'search(lo=9, h…' says less than it could.
+    stack_item_width: int = 300
     stack_item_height: int = 44
     stack_item_gap: int = 6
 
     code_line_height: int = 30
     code_padding: int = 18
-    code_max_lines: int = 8
+    # Twelve fits the stage at full size, and a listing worth showing in
+    # a lesson is usually a whole short function. At eight, an eleven-
+    # line binary search lost its last four lines to the marker.
+    code_max_lines: int = 12
     code_width: int = 680
 
     group_padding: int = 22
     group_label_height: int = 26
 
     band_gap: int = 30
+
+    # --- fitting ---------------------------------------------------------
+    #
+    # A row of cells used to be laid out at its natural size whatever the
+    # count, so a twelve-value array breached the margin and a thirteen-
+    # value one ran off the canvas entirely — which is exactly the shape a
+    # binary-search lesson produces. A band that does not fit is now
+    # scaled down until it does.
+    #
+    # These are the floors. Below them the content is too small to read,
+    # and the honest answer is a smaller row rather than a wider canvas,
+    # so scaling stops here and the surplus is dropped with a marker
+    # instead of being drawn outside the frame.
+    min_cell_width: int = 34
+    min_node_diameter: int = 30
+    min_stack_item_height: int = 16
+    min_scale: float = 0.38
+
+    # A cell grows to hold its value when there is room, up to here. An
+    # array cell holding a word rather than a number is legitimate — a
+    # lesson may show 'needle' or 'left half' in one — and a fixed
+    # 88-pixel cell cut those to 'nee…'.
+    max_cell_width: int = 230
+
+    # How many lines a single text element may occupy before the rest is
+    # elided. Measured, not assumed — see `layout_scene`.
+    max_text_lines: int = 4
 
     # --- type sizes ------------------------------------------------------
     title_size: int = 24
@@ -135,6 +168,18 @@ class VideoRenderConfig:
     def frames_for(self, seconds: float) -> int:
         """Whole frames for a duration, never fewer than one."""
         return max(1, round(seconds * self.fps))
+
+    def usable_width(self) -> int:
+        """Horizontal room inside the margins."""
+        return self.width - 2 * self.margin
+
+    def stage_height(self) -> int:
+        """Vertical room between the title and caption bands."""
+        return self.stage_bottom() - self.stage_top()
+
+    def text_line_height(self) -> int:
+        """Baseline pitch for a wrapped block of prose."""
+        return self.text_size + 8
 
 
 @dataclass(frozen=True)
@@ -170,6 +215,16 @@ class PlacedElement:
     `target_box` is resolved at layout time so the drawing code never has
     to look another element up: a pointer already knows the rectangle it
     is aiming at.
+
+    `scale` is how much a band had to shrink to fit the frame. A row of
+    six cells is drawn at 1.0; a row of twenty is drawn smaller, and the
+    drawer scales its type by the same factor so the text stays in
+    proportion to the box rather than overflowing it. Geometry only — it
+    is not a state, not a style, and nothing in the lesson can set it.
+
+    `lines` is the wrapped form of `value` for the kinds that need one,
+    measured at layout time so the height reserved for a block of prose
+    is the height it will actually draw in. Empty for everything else.
     """
 
     id: str
@@ -178,6 +233,8 @@ class PlacedElement:
     state: str
     box: Box
     target_box: Box | None = None
+    scale: float = 1.0
+    lines: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -314,6 +371,97 @@ def total_duration(
 
 
 # --------------------------------------------------------------------------
+# measurement
+# --------------------------------------------------------------------------
+#
+# Layout needs to know how wide a string will draw, and this module
+# deliberately cannot import Pillow — its whole value is that geometry is
+# testable as arithmetic, with no font engine and no encoder anywhere
+# near it.
+#
+# So the measurer is passed in. The renderer supplies one backed by the
+# real font, which is what makes a reserved row exactly as tall as the
+# text that lands in it. Without one, the estimate below is used: it is
+# deterministic and close enough for a bounds test, and it is never what
+# a real render uses.
+
+
+def estimate_width(text: str, size: int) -> float:
+    """Roughly how wide `text` draws at `size`, with no font available.
+
+    An average advance of just over half the point size, which is about
+    right for the sans faces in the candidate list. Only ever a fallback:
+    a real render measures the glyphs it is actually going to draw.
+    """
+    return len(text) * size * 0.52
+
+
+def wrap_to_width(text: str, size: int, max_width: int, measure=None) -> list[str]:
+    """Greedy word wrap using whatever measurer is available.
+
+    `measure` is a callable (text, size) -> width in pixels. The same
+    algorithm the renderer uses, kept here so the number of lines a block
+    needs is known while its height is still being decided rather than
+    after the space for it has been committed.
+
+    A single word wider than the line is left long rather than broken
+    mid-word; the drawer truncates it visibly if it still does not fit.
+    """
+    measure = measure or estimate_width
+
+    words = text.split()
+    if not words:
+        return []
+
+    lines: list[str] = []
+    current = words[0]
+    for word in words[1:]:
+        candidate = f"{current} {word}"
+        if measure(candidate, size) <= max_width:
+            current = candidate
+        else:
+            lines.append(current)
+            current = word
+    lines.append(current)
+    return lines
+
+
+def fit_scale(natural: int, available: int, floor: float) -> float:
+    """How much a band must shrink to fit, never below `floor`.
+
+    Returns 1.0 when it already fits. The floor exists because there is a
+    size below which shrinking stops helping and starts hiding: past it
+    the band is trimmed instead, which at least leaves what remains
+    readable.
+    """
+    if natural <= available or natural <= 0:
+        return 1.0
+    return max(floor, available / natural)
+
+
+def clamp_box(box: "Box", config: VideoRenderConfig) -> "Box":
+    """Pull a rectangle back inside the drawable stage.
+
+    Applies to containers whose bounds are derived rather than chosen — a
+    group takes its size from its children and can end up reaching above
+    the title band or past the left margin, neither of which it asked
+    for. Content boxes are fitted rather than clamped, because moving one
+    would break the row it belongs to.
+    """
+    left = max(config.margin // 2, box.x)
+    top = max(config.stage_top(), box.y)
+    right = min(config.width - config.margin // 2, box.right)
+    bottom = min(config.stage_bottom(), box.bottom)
+
+    return Box(
+        x=left,
+        y=top,
+        width=max(1, right - left),
+        height=max(1, bottom - top),
+    )
+
+
+# --------------------------------------------------------------------------
 # layout
 # --------------------------------------------------------------------------
 
@@ -325,29 +473,96 @@ class _Cursor:
     rows: list[Box] = field(default_factory=list)
 
 
+def fit_row(
+    count: int, width: int, gap: int, minimum: int,
+    config: VideoRenderConfig, squeeze: float = 1.0,
+) -> tuple[int, int, float]:
+    """Item size, gap and scale for a centred row that has to fit.
+
+    Sized by integer floor rather than rounding. Rounding a scaled width
+    up means the span computed from the result is wider than the span the
+    scale was chosen for, which is how a twelve-cell row ended up two
+    pixels inside its own margin — fitted, and still wrong.
+    """
+    if count <= 0:
+        return width, gap, 1.0
+
+    natural = count * width + (count - 1) * gap
+    scale = min(
+        squeeze, fit_scale(natural, config.usable_width(), config.min_scale)
+    )
+
+    sized = max(minimum, int(width * scale))
+    spacing = max(2, int(gap * scale))
+
+    # Floor can still leave the row a pixel or two over when the scale is
+    # at its floor and the count is very high; trim the gap, then the
+    # item, until the span genuinely fits.
+    while count * sized + (count - 1) * spacing > config.usable_width():
+        if spacing > 2:
+            spacing -= 1
+        elif sized > 8:
+            sized -= 1
+        else:
+            break
+
+    return sized, spacing, scale
+
+
 def layout_array(
     elements: list[LessonElement], config: VideoRenderConfig, top: int
 ) -> list[Box]:
-    """A horizontal row of equal cells, centred on the canvas.
+    """A horizontal row of equal cells, centred and fitted to the frame.
 
     Centred rather than left-aligned so an array that shrinks between
     scenes stays visually anchored instead of sliding to one side.
-    """
-    if not elements:
-        return []
 
-    span = len(elements) * config.cell_width + (len(elements) - 1) * config.cell_gap
+    Fitted, because a row of cells at their natural size stops fitting at
+    twelve and leaves the canvas at thirteen — and a binary-search lesson
+    routinely has more than that. The row is scaled down until its span
+    is inside the margins, so the same code draws six values large and
+    twenty values small rather than drawing twenty values half off the
+    screen.
+    """
+    return array_boxes(len(elements), config, top)[0]
+
+
+def cell_width_for(values, config: VideoRenderConfig, measure=None) -> int:
+    """How wide a cell has to be to hold the widest value in the row.
+
+    Never narrower than the configured cell and never wider than the
+    cap, so a row of numbers looks exactly as it always did and a row of
+    words stops being truncated for no reason. The row is still fitted to
+    the frame afterwards — asking for more room does not mean getting it.
+    """
+    measure = measure or estimate_width
+    widest = max(
+        (measure(str(value), config.cell_size) for value in values), default=0
+    )
+    return int(min(config.max_cell_width, max(config.cell_width, widest + 22)))
+
+
+def array_boxes(
+    count: int, config: VideoRenderConfig, top: int, squeeze: float = 1.0,
+    content_width: int | None = None,
+) -> tuple[list[Box], float]:
+    """The cells of a row, and the scale they were drawn at."""
+    if count <= 0:
+        return [], 1.0
+
+    width, gap, scale = fit_row(
+        count, max(config.cell_width, content_width or 0), config.cell_gap,
+        config.min_cell_width, config, squeeze,
+    )
+    height = max(config.min_cell_width, int(config.cell_height * scale))
+
+    span = count * width + (count - 1) * gap
     start = (config.width - span) // 2
 
     return [
-        Box(
-            x=start + index * (config.cell_width + config.cell_gap),
-            y=top,
-            width=config.cell_width,
-            height=config.cell_height,
-        )
-        for index in range(len(elements))
-    ]
+        Box(x=start + index * (width + gap), y=top, width=width, height=height)
+        for index in range(count)
+    ], scale
 
 
 def layout_text(config: VideoRenderConfig, top: int) -> Box:
@@ -360,34 +575,108 @@ def layout_text(config: VideoRenderConfig, top: int) -> Box:
     )
 
 
-def layout_label(target: Box, config: VideoRenderConfig) -> Box:
-    """A short name sitting directly under whatever it names."""
-    width = config.cell_width + config.cell_gap
+def layout_beside(
+    target: Box, config: VideoRenderConfig, scale: float = 1.0
+) -> Box:
+    """A name set to the RIGHT of what it names, for a vertical pile.
+
+    Under is the wrong side for a stack item: the space under it is
+    occupied by the item below, so an annotation placed there is drawn
+    over a neighbour. Beside it is empty, and reads as belonging to the
+    row it is level with.
+    """
+    width = max(90, round((config.cell_width + config.cell_gap) * scale))
+    gap = round(config.attachment_gap * scale)
+    height = max(20, round(config.attached_height * scale))
+
+    # Kept inside the frame even when the pile is wide.
+    x = min(target.right + gap, config.width - config.margin // 2 - width)
     return Box(
-        x=target.center_x - width // 2,
-        y=target.bottom + config.attachment_gap,
+        x=x,
+        y=target.center_y - height // 2,
         width=width,
-        height=config.attached_height,
+        height=height,
     )
 
 
-def layout_pointer(target: Box, config: VideoRenderConfig) -> Box:
+def annotation_slots(attached: list[LessonElement]) -> dict[str, int]:
+    """Which row under its target each annotation takes.
+
+    Two annotations on one target used to be placed on top of each
+    other: a label and an arrow on the same cell put the arrow's shaft
+    straight through the label's word, and a `low` pointer and a `mid`
+    label meeting on one cell — which is how a binary search ends —
+    printed both names in the same place.
+
+    Labels and pointers take rows 0, 1, 2… in the order the scene lists
+    them. An arrow goes below all of them, and never higher than row 1,
+    because its shaft needs a row of clear space to run up through.
+    """
+    slots: dict[str, int] = {}
+    stacked: dict[str, int] = {}
+    arrows: list[LessonElement] = []
+
+    for element in attached:
+        if not element.target_id:
+            continue
+        if element.kind == "arrow":
+            arrows.append(element)
+            continue
+        row = stacked.get(element.target_id, 0)
+        slots[element.id] = row
+        stacked[element.target_id] = row + 1
+
+    for element in arrows:
+        row = max(1, stacked.get(element.target_id, 0))
+        slots[element.id] = row
+        stacked[element.target_id] = row + 1
+
+    return slots
+
+
+def annotation_rows(attached: list[LessonElement]) -> int:
+    """The deepest stack of annotation rows under any one target."""
+    slots = annotation_slots(attached)
+    return max((row + 1 for row in slots.values()), default=0)
+
+
+def layout_label(
+    target: Box, config: VideoRenderConfig, scale: float = 1.0, slot: int = 0
+) -> Box:
+    """A short name sitting under whatever it names, in its own row."""
+    width = max(target.width, round((config.cell_width + config.cell_gap) * scale))
+    attached = round(config.attached_height * scale)
+    return Box(
+        x=target.center_x - width // 2,
+        y=target.bottom + round(config.attachment_gap * scale) + slot * attached,
+        width=width,
+        height=attached,
+    )
+
+
+def layout_pointer(
+    target: Box, config: VideoRenderConfig, scale: float = 1.0, slot: int = 0
+) -> Box:
     """A marker under its target, aimed up at it.
 
     Under rather than over: an array row has the caption below it and
     empty space above, so pointing up from beneath keeps the mark and the
     thing it marks in the same glance.
     """
-    width = config.cell_width
+    width = max(target.width, round(config.cell_width * scale))
+    attached = round(config.attached_height * scale)
     return Box(
         x=target.center_x - width // 2,
-        y=target.bottom + config.attachment_gap,
+        y=target.bottom + round(config.attachment_gap * scale) + slot * attached,
         width=width,
-        height=config.attached_height,
+        height=attached,
     )
 
 
-def layout_arrow(target: Box, config: VideoRenderConfig) -> Box:
+def layout_arrow(
+    target: Box, config: VideoRenderConfig, scale: float = 1.0,
+    slot: int = 1, beside: bool = False,
+) -> Box:
     """A connector anchored just beneath what it points at.
 
     An arrow in this contract carries ONE reference — target_id — so it
@@ -401,45 +690,66 @@ def layout_arrow(target: Box, config: VideoRenderConfig) -> Box:
     target_id already expresses, and the node drawer draws it edge to
     edge.
     """
-    width = config.cell_width + config.cell_gap
+    width = max(target.width, round((config.cell_width + config.cell_gap) * scale))
+    attached = round(config.attached_height * scale)
+
+    # When the target already carries a label or pointer, the shaft is
+    # moved off the centre line so it does not run through their words.
+    # A third of the target's width keeps the head on the target itself.
+    shift = target.width // 3 if beside else 0
     return Box(
-        x=target.center_x - width // 2,
-        y=target.bottom + config.attachment_gap + config.attached_height,
+        x=target.center_x + shift - width // 2,
+        y=target.bottom + round(config.attachment_gap * scale) + slot * attached,
         width=width,
-        height=config.attached_height,
+        height=attached,
     )
 
 
 def layout_nodes(
     count: int, config: VideoRenderConfig, top: int
 ) -> list[Box]:
-    """A centred horizontal row of equal circles.
+    """A centred horizontal row of equal circles, fitted to the frame.
 
     Laid out like an array because that is how a linked list, a level of
     a tree or a path through a graph reads; the difference between a node
     and an array cell is its shape, which is the renderer's business.
-    """
-    if count <= 0:
-        return []
 
-    span = count * config.node_diameter + (count - 1) * config.node_gap
+    Fitted for the same reason a row of cells is: eleven circles at their
+    natural diameter already reach past both edges.
+    """
+    return node_boxes(count, config, top)[0]
+
+
+def node_boxes(
+    count: int, config: VideoRenderConfig, top: int, squeeze: float = 1.0
+) -> tuple[list[Box], float]:
+    """The circles of a row, and the scale they were drawn at."""
+    if count <= 0:
+        return [], 1.0
+
+    diameter, gap, scale = fit_row(
+        count, config.node_diameter, config.node_gap,
+        config.min_node_diameter, config, squeeze,
+    )
+
+    span = count * diameter + (count - 1) * gap
     start = (config.width - span) // 2
 
     return [
         Box(
-            x=start + index * (config.node_diameter + config.node_gap),
+            x=start + index * (diameter + gap),
             y=top,
-            width=config.node_diameter,
-            height=config.node_diameter,
+            width=diameter,
+            height=diameter,
         )
         for index in range(count)
-    ]
+    ], scale
 
 
 def layout_stack(
     count: int, config: VideoRenderConfig, top: int
 ) -> list[Box]:
-    """A centred vertical pile, first item at the BOTTOM.
+    """A centred vertical pile, first item at the BOTTOM, fitted to the stage.
 
     A stack grows upward, so the elements are drawn in the order the
     lesson lists them with the first at the bottom and the last on top —
@@ -447,23 +757,64 @@ def layout_stack(
     picture. This is a renderer convention, not something the contract
     states, and it is the one place here that reads an ordering into a
     list rather than taking it literally.
+
+    Fitted vertically rather than horizontally: ten frames at their
+    natural height already run under the caption, and fourteen fall off
+    the bottom of the canvas.
+    """
+    return stack_boxes(count, config, top)[0]
+
+
+def stack_boxes(
+    count: int, config: VideoRenderConfig, top: int, squeeze: float = 1.0
+) -> tuple[list[Box], float]:
+    """The items of a pile, and the scale they were drawn at.
+
+    Measured against the whole stage rather than against the room left
+    below `top`, so that the height computed while bands are being
+    measured and the height produced while they are being placed are the
+    same number. They were not, and a ten-item stack overflowed by
+    exactly the distance the cursor had already travelled.
     """
     if count <= 0:
-        return []
+        return [], 1.0
 
-    x = (config.width - config.stack_item_width) // 2
-    pitch = config.stack_item_height + config.stack_item_gap
+    natural = (
+        count * config.stack_item_height + (count - 1) * config.stack_item_gap
+    )
+    scale = min(
+        squeeze, fit_scale(natural, config.stage_height(), config.min_scale)
+    )
+
+    height = max(config.min_stack_item_height, int(config.stack_item_height * scale))
+    gap = max(2, int(config.stack_item_gap * scale))
+    width = int(config.stack_item_width * max(scale, 0.75))
+
+    # The same last resort a row uses: once the floor binds, the scale no
+    # longer predicts the height, so close the gaps and then the items
+    # until the pile genuinely fits the stage. A twenty-one frame stack
+    # overflowed by 24 pixels before this.
+    while count * height + (count - 1) * gap > config.stage_height():
+        if gap > 1:
+            gap -= 1
+        elif height > 10:
+            height -= 1
+        else:
+            break
+
+    x = (config.width - width) // 2
+    pitch = height + gap
 
     return [
         Box(
             # index 0 sits at the bottom of the pile.
             x=x,
             y=top + (count - 1 - index) * pitch,
-            width=config.stack_item_width,
-            height=config.stack_item_height,
+            width=width,
+            height=height,
         )
         for index in range(count)
-    ]
+    ], scale
 
 
 def code_lines(value: str, config: VideoRenderConfig) -> list[str]:
@@ -484,13 +835,12 @@ def code_lines(value: str, config: VideoRenderConfig) -> list[str]:
 
 
 def layout_code(
-    value: str, config: VideoRenderConfig, top: int
+    value: str, config: VideoRenderConfig, top: int, squeeze: float = 1.0
 ) -> Box:
     """A centred block sized to the number of lines it holds."""
-    height = (
-        len(code_lines(value, config)) * config.code_line_height
-        + 2 * config.code_padding
-    )
+    line_height = max(14, int(config.code_line_height * squeeze))
+    padding = max(6, int(config.code_padding * squeeze))
+    height = len(code_lines(value, config)) * line_height + 2 * padding
     width = min(config.code_width, config.width - 2 * config.margin)
     return Box(x=(config.width - width) // 2, y=top, width=width, height=height)
 
@@ -514,7 +864,13 @@ def layout_group(children: list[Box], config: VideoRenderConfig) -> Box:
     )
     bottom = max(child.bottom for child in children) + config.group_padding
 
-    return Box(x=left, y=top, width=right - left, height=bottom - top)
+    # Clamped, because none of those four numbers was chosen — they come
+    # from wherever the children happened to land. A group around a wide
+    # array reached past the left margin, and one around a tall stack
+    # reached up into the title band; both were drawn there.
+    return clamp_box(
+        Box(x=left, y=top, width=right - left, height=bottom - top), config
+    )
 
 
 def layout_empty_group(config: VideoRenderConfig, top: int) -> Box:
@@ -615,34 +971,73 @@ def _fallback_row(config: VideoRenderConfig, cursor: _Cursor) -> Box:
     return box
 
 
-def _band_height(
-    kind: str, elements: list[LessonElement], config: VideoRenderConfig
+def text_lines_for(
+    value: str, config: VideoRenderConfig, measure=None
+) -> list[str]:
+    """The lines one text element will draw as, capped and elided.
+
+    Measured rather than assumed. A text row used to be given a fixed 52
+    pixels whatever it held, while the drawer wrapped to as many lines as
+    the words needed — two lines overflowed the row by 16 pixels and a
+    short paragraph by 50, straight over whatever the next band had been
+    promised.
+
+    Past the cap the remainder is replaced by a marker, so what is
+    dropped is visible rather than silently painted over the band below.
+    """
+    lines = wrap_to_width(value, config.text_size, config.usable_width(), measure)
+    if len(lines) <= config.max_text_lines:
+        return lines
+
+    kept = lines[: config.max_text_lines - 1]
+    kept.append(f"{lines[config.max_text_lines - 1]} …")
+    return kept
+
+
+def text_row_height(
+    value: str, config: VideoRenderConfig, measure=None, squeeze: float = 1.0
 ) -> int:
-    """How tall one band of same-kind elements will be."""
+    """How tall a block of prose actually needs to be."""
+    count = max(1, len(text_lines_for(value, config, measure)))
+    line_height = max(16, int(config.text_line_height() * squeeze))
+    return max(int(config.text_row_height * squeeze), count * line_height)
+
+
+def _band_height(
+    kind: str, elements: list[LessonElement], config: VideoRenderConfig,
+    measure=None, squeeze: float = 1.0,
+) -> int:
+    """How tall one band of same-kind elements will be.
+
+    The same numbers the placement pass uses, so the vertical centring
+    decided here and the boxes produced there cannot disagree.
+    """
     if not elements:
         return 0
     if kind == "array":
-        return config.cell_height
-    if kind == "node":
-        return config.node_diameter
-    if kind == "stack":
-        count = len(elements)
-        return (
-            count * config.stack_item_height
-            + (count - 1) * config.stack_item_gap
+        boxes, _ = array_boxes(
+            len(elements), config, 0, squeeze,
+            cell_width_for([e.value for e in elements], config, measure),
         )
+        return boxes[0].height
+    if kind == "node":
+        boxes, _ = node_boxes(len(elements), config, 0, squeeze)
+        return boxes[0].height
+    if kind == "stack":
+        boxes, _ = stack_boxes(len(elements), config, 0, squeeze)
+        return max(box.bottom for box in boxes)
     if kind == "code":
         return sum(
-            layout_code(element.value, config, 0).height for element in elements
-        ) + config.band_gap * (len(elements) - 1)
+            layout_code(e.value, config, 0, squeeze).height for e in elements
+        ) + int(config.band_gap * squeeze) * (len(elements) - 1)
     return (
-        len(elements) * config.text_row_height
-        + (len(elements) - 1) * config.text_row_gap
+        sum(text_row_height(e.value, config, measure, squeeze) for e in elements)
+        + (len(elements) - 1) * int(config.text_row_gap * squeeze)
     )
 
 
 def layout_scene(
-    scene: LessonScene, config: VideoRenderConfig
+    scene: LessonScene, config: VideoRenderConfig, measure=None
 ) -> SceneLayout:
     """Place every element in one scene.
 
@@ -659,6 +1054,11 @@ def layout_scene(
     stage instead and may run under the caption; that is a limit of a
     fixed canvas, and the alternative — silently shrinking everything —
     would make two scenes of the same lesson draw at different scales.
+
+    `measure` is a callable (text, size) -> pixel width, supplied by the
+    renderer so prose can be wrapped against the font it will really be
+    drawn in. Without one a deterministic estimate is used, which is
+    enough for a bounds test and is never what a render uses.
 
     Raises UnsupportedElementKind for a kind this renderer cannot draw,
     before anything is encoded, so an unsupported lesson fails in
@@ -687,10 +1087,13 @@ def layout_scene(
     # must not push the stack down, and an annotation on the stack must
     # not leave a hole under the array.
     targeted = {e.target_id for e in attached if e.target_id}
-    # An arrow sits one row lower than a label or pointer, so it needs
-    # the most room; reserve for the deepest kind actually present.
-    depth = 2 if any(e.kind == "arrow" for e in attached) else 1
+    # As many rows as the most-annotated target needs: one for a lone
+    # label, two for an arrow, more when several name the same thing.
+    slots = annotation_slots(attached)
+    depth = max(1, annotation_rows(attached))
     reserve = config.attachment_gap + depth * config.attached_height
+    # Annotations shrink with the band they hang from, but reserving the
+    # unscaled depth costs only a little slack and never too little.
 
     bands = [(kind, by_kind[kind]) for kind in _BAND_ORDER if by_kind[kind]]
     band_reserve = {
@@ -698,54 +1101,123 @@ def layout_scene(
         for kind, elements in bands
     }
 
-    content_height = (
-        sum(_band_height(kind, elements, config) for kind, elements in bands)
-        + sum(band_reserve.values())
-        + config.band_gap * max(0, len(bands) - 1)
+    # A group reaches above its topmost child by its own padding and
+    # label. Budgeting for that here is what stops a centred scene from
+    # pushing the group's outline up into the title band — where it used
+    # to be drawn, over the lesson title.
+    group_headroom = (
+        config.group_padding + config.group_label_height if groups else 0
     )
 
-    stage_height = config.stage_bottom() - config.stage_top()
+    def measured(squeeze: float) -> int:
+        return (
+            sum(
+                _band_height(kind, elements, config, measure, squeeze)
+                for kind, elements in bands
+            )
+            + sum(band_reserve.values())
+            + int(config.band_gap * squeeze) * max(0, len(bands) - 1)
+        )
+
+    # Measure at full size, then, only if the scene is too tall for the
+    # stage, shrink the whole of it by one factor and measure again.
+    #
+    # One factor for the scene rather than per band, because a scene that
+    # squeezed only its array would change the relative sizes of things
+    # the lesson put side by side. What this replaces is worse than
+    # either: the content simply ran past the caption rule and off the
+    # bottom of the frame.
+    available = config.stage_height() - group_headroom
+    squeeze = fit_scale(measured(1.0), available, config.min_scale)
+
+    # Then converge. A single ratio is not quite enough on its own,
+    # because several of the sizes it scales have floors under them — a
+    # code line will not go below 14 pixels, a cell not below its
+    # minimum — so once a floor binds, the band stops shrinking in
+    # proportion and the scene comes out a few pixels taller than the
+    # ratio predicted. Stepping down until it genuinely fits is exact
+    # where arithmetic alone is merely close.
+    #
+    # Bounded and deterministic: the same scene always converges to the
+    # same factor in the same number of steps.
+    for _ in range(40):
+        if measured(squeeze) <= available or squeeze <= config.min_scale:
+            break
+        squeeze = max(config.min_scale, squeeze - 0.02)
+
+    content_height = measured(squeeze)
+
     cursor = _Cursor(
-        y=config.stage_top() + max(0, (stage_height - content_height) // 2)
+        y=config.stage_top()
+        + group_headroom
+        + max(0, (available - content_height) // 2)
     )
 
     placed: dict[str, PlacedElement] = {}
 
-    def remember(element: LessonElement, box: Box, target: Box | None = None):
+    def remember(
+        element: LessonElement,
+        box: Box,
+        target: Box | None = None,
+        scale: float = 1.0,
+        lines: tuple[str, ...] = (),
+    ):
         placed[element.id] = PlacedElement(
             id=element.id, kind=element.kind, value=element.value,
             state=element.state, box=box, target_box=target,
+            scale=scale, lines=lines,
         )
 
     for index, (kind, elements) in enumerate(bands):
         if index:
-            cursor.y += config.band_gap
+            cursor.y += int(config.band_gap * squeeze)
+
+        wrapped: list[tuple[str, ...]] = [() for _ in elements]
+        scale = 1.0
 
         if kind == "array":
-            boxes = layout_array(elements, config, cursor.y)
+            boxes, scale = array_boxes(
+                len(elements), config, cursor.y, squeeze,
+                cell_width_for([e.value for e in elements], config, measure),
+            )
         elif kind == "node":
-            boxes = layout_nodes(len(elements), config, cursor.y)
+            boxes, scale = node_boxes(len(elements), config, cursor.y, squeeze)
         elif kind == "stack":
-            boxes = layout_stack(len(elements), config, cursor.y)
+            boxes, scale = stack_boxes(len(elements), config, cursor.y, squeeze)
         elif kind == "code":
             boxes = []
+            scale = squeeze
             top = cursor.y
             for element in elements:
-                box = layout_code(element.value, config, top)
+                box = layout_code(element.value, config, top, squeeze)
                 boxes.append(box)
-                top = box.bottom + config.band_gap
+                top = box.bottom + int(config.band_gap * squeeze)
         else:  # text
             boxes = []
+            wrapped = []
+            scale = squeeze
             top = cursor.y
-            for _ in elements:
-                box = layout_text(config, top)
+            for element in elements:
+                lines = text_lines_for(element.value, config, measure)
+                box = Box(
+                    x=config.margin,
+                    y=top,
+                    width=config.usable_width(),
+                    height=text_row_height(
+                        element.value, config, measure, squeeze
+                    ),
+                )
                 boxes.append(box)
-                top = box.bottom + config.text_row_gap
+                wrapped.append(tuple(lines))
+                top = box.bottom + int(config.text_row_gap * squeeze)
 
-        for element, box in zip(elements, boxes):
-            remember(element, box)
+        for element, box, lines in zip(elements, boxes, wrapped):
+            remember(element, box, scale=scale, lines=lines)
 
-        cursor.y += _band_height(kind, elements, config) + band_reserve[kind]
+        cursor.y += (
+            _band_height(kind, elements, config, measure, squeeze)
+            + band_reserve[kind]
+        )
 
     # A node may link to another node — a linked list, a tree edge. The
     # target is resolved once every free-standing element has a place, so
@@ -764,12 +1236,34 @@ def layout_scene(
         if target is None:
             box = _fallback_row(config, cursor)
             remember(element, box)
-        elif element.kind == "label":
-            remember(element, layout_label(target.box, config), target.box)
+            continue
+
+        # An annotation on a row that had to shrink shrinks with it,
+        # rather than sitting at full size under a half-height cell.
+        scale = target.scale
+
+        # A pile has no free space beneath any of its items except the
+        # bottom one, so an annotation on a stack goes beside it.
+        if target.kind == "stack":
+            remember(
+                element, layout_beside(target.box, config, scale),
+                target.box, scale=scale,
+            )
+            continue
+
+        slot = slots.get(element.id, 0)
+        if element.kind == "label":
+            box = layout_label(target.box, config, scale, slot)
         elif element.kind == "pointer":
-            remember(element, layout_pointer(target.box, config), target.box)
+            box = layout_pointer(target.box, config, scale, slot)
         else:  # arrow
-            remember(element, layout_arrow(target.box, config), target.box)
+            shares = any(
+                other.target_id == element.target_id
+                and other.kind in ("label", "pointer")
+                for other in attached
+            )
+            box = layout_arrow(target.box, config, scale, slot, beside=shares)
+        remember(element, box, target.box, scale=scale)
 
     # Groups last: their bounds are whatever their children turned out to
     # occupy, which is only known once everything else is placed.
@@ -800,7 +1294,7 @@ def layout_scene(
 
 
 def layout_lesson(
-    lesson: VisualLesson, config: VideoRenderConfig
+    lesson: VisualLesson, config: VideoRenderConfig, measure=None
 ) -> tuple[SceneLayout, ...]:
     """Lay out every scene, in order."""
-    return tuple(layout_scene(scene, config) for scene in lesson.scenes)
+    return tuple(layout_scene(scene, config, measure) for scene in lesson.scenes)

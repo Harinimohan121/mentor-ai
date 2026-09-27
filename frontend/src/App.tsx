@@ -28,6 +28,8 @@ import { NextLessonView } from "./components/NextLessonView";
 import { VideoLessonView } from "./components/VideoLessonView";
 import { useLessonVideo } from "./components/useLessonVideo";
 import { VisualExplanationView } from "./components/VisualExplanationView";
+import { showsHome } from "./lib/navigation";
+import type { Phase } from "./lib/navigation";
 import { nextLessonView } from "./lib/nextLesson";
 import { displayName, phaseFor, userId } from "./lib/session";
 import { buildAnswers } from "./lib/submission";
@@ -69,7 +71,6 @@ import {
  * button, and never sent automatically.
  */
 
-type Phase = "input" | "loading" | "session";
 
 /** How a failed /learn/respond should be offered back to the learner. */
 interface SubmitFailure {
@@ -206,6 +207,21 @@ export default function App() {
     }
   }
 
+  /**
+   * Back to the question box, from anywhere in a lesson.
+   *
+   * The same reset as "Learn another thing", plus a scroll to the top: a
+   * lesson page is long, and arriving home halfway down it would look
+   * like nothing happened. The auth session is untouched, so this never
+   * signs anyone out. Clearing the lesson unmounts the video, which
+   * cancels its poll; no request is made, so no job can be created or
+   * duplicated by going home.
+   */
+  function handleHome() {
+    handleLearnSomethingElse();
+    window.scrollTo({ top: 0 });
+  }
+
   function handleLearnSomethingElse() {
     setPhase("input");
     clearSession();
@@ -266,7 +282,11 @@ export default function App() {
   }
 
   return (
-    <AppShell account={displayName(session)} onSignOut={handleSignOut}>
+    <AppShell
+      account={displayName(session)}
+      onSignOut={handleSignOut}
+      onHome={showsHome(phase) ? handleHome : undefined}
+    >
       {phase === "loading" && <LearningLoading />}
 
       {phase === "input" && (

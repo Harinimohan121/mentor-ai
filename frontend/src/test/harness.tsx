@@ -135,3 +135,22 @@ export function renderShell(
 export function renderConfirmEmail(email: string): string {
   return html(<ConfirmEmailNotice email={email} onBack={() => {}} />);
 }
+
+export function renderShellWithHome(
+  withHome: boolean,
+  video: LessonVideo | null,
+): string {
+  return html(
+    <AppShell
+      account="learner@example.test"
+      onSignOut={() => {}}
+      onHome={withHome ? () => {} : undefined}
+    >
+      {video ? (
+        <VideoLessonView state={videoState(video)} onUseInteractive={() => {}} />
+      ) : (
+        <p>the question box</p>
+      )}
+    </AppShell>,
+  );
+}
