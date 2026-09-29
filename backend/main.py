@@ -1,7 +1,7 @@
 import logging
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
@@ -36,6 +36,7 @@ from app.auth import AuthenticatedUser, get_current_user
 from app.db import video_job_repo
 from app.db.session import configure as configure_database
 from app.db.session import is_configured as database_configured
+from app.db.session import session_scope
 from app.models.video import LessonVideo
 from app.orchestration.orchestrator import (
     build_learning_session,
@@ -44,6 +45,7 @@ from app.orchestration.orchestrator import (
 from app.services import (
     assessment_store,
     learner_model,
+    learning_jobs,
     observability,
     video_jobs,
     video_storage,
@@ -156,21 +158,15 @@ def failure_code(exc: BaseException) -> str:
     return "INTERNAL"
 
 
-def failed(where: str, exc: Exception) -> HTTPException:
-    """Log what actually happened; tell the caller what kind of thing it was.
+def describe_failure(where: str, exc: Exception) -> tuple[int, Failure]:
+    """Log what happened and say what kind of failure it was.
 
-    The caller gets a code, one fixed sentence and whether retrying makes
-    sense — never the exception's own text. That text is where a provider
-    payload, a SQL statement with its parameters, or a stored answer key
-    would appear, and a response is not a place to publish any of them.
-
-    The correlation id already on this request ties the two together, so
-    the detail is one grep away for whoever runs the server. Upstream
-    failures are logged as warnings with their kind and status rather than
-    as tracebacks: a model timing out is an event, not a defect.
+    The part of `failed` that does not depend on there being a request to
+    answer, so a learning job failing on a worker thread is logged and
+    described exactly as a failing request is.
     """
     code = failure_code(exc)
-    status, message, retryable = FAILURES[code]
+    status_code, message, retryable = FAILURES[code]
 
     if code.startswith("UPSTREAM_") or code == "CONFIGURATION":
         upstream = classify(exc)
@@ -188,12 +184,26 @@ def failed(where: str, exc: Exception) -> HTTPException:
     elif code == "INVALID_REQUEST":
         logger.info("%s refused an invalid submission", where)
     else:
-        logger.exception("%s failed", where)
+        logger.error("%s failed", where, exc_info=exc)
 
-    return HTTPException(
-        status_code=status,
-        detail=Failure(code=code, message=message, retryable=retryable).model_dump(),
-    )
+    return status_code, Failure(code=code, message=message, retryable=retryable)
+
+
+def failed(where: str, exc: Exception) -> HTTPException:
+    """Log what actually happened; tell the caller what kind of thing it was.
+
+    The caller gets a code, one fixed sentence and whether retrying makes
+    sense — never the exception's own text. That text is where a provider
+    payload, a SQL statement with its parameters, or a stored answer key
+    would appear, and a response is not a place to publish any of them.
+
+    The correlation id already on this request ties the two together, so
+    the detail is one grep away for whoever runs the server. Upstream
+    failures are logged as warnings with their kind and status rather than
+    as tracebacks: a model timing out is an event, not a defect.
+    """
+    status_code, failure = describe_failure(where, exc)
+    return HTTPException(status_code=status_code, detail=failure.model_dump())
 
 
 @asynccontextmanager
@@ -502,6 +512,150 @@ def learn(request: LearnRequest, user: AuthenticatedUser = AUTHENTICATED):
         return build_learning_session(user.learner_id, request.prompt)
     except Exception as exc:
         raise failed("learn", exc) from exc
+
+
+def _describe_job_failure(exc: Exception) -> learning_jobs.JobFailure:
+    _, failure = describe_failure("learn_job", exc)
+    return learning_jobs.JobFailure(**failure.model_dump())
+
+
+def _build_for_job(learner_id: str, prompt: str, on_stage) -> LearningSession:
+    return build_learning_session(learner_id, prompt, on_stage=on_stage)
+
+
+@app.post(
+    "/learn/jobs",
+    response_model=learning_jobs.LearningJobView,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+def start_learning_job(
+    request: LearnRequest, user: AuthenticatedUser = AUTHENTICATED
+):
+    """Start preparing a lesson and answer at once with a handle to poll.
+
+    The same pipeline as /learn, run on a worker instead of inside this
+    request, so the learner has something true to look at within
+    milliseconds instead of a blank wait of forty seconds. Nothing is
+    faster: the job takes as long as the lesson does. What is faster is
+    knowing it has started, and which stage it has reached.
+
+    A second request for the same thing while it is being prepared gets
+    the same job back. A request for something else supersedes it.
+    """
+    return learning_jobs.jobs.submit(
+        user.learner_id,
+        request.prompt,
+        build=_build_for_job,
+        describe=_describe_job_failure,
+    )
+
+
+@app.get("/learn/jobs/{job_id}", response_model=learning_jobs.LearningJobView)
+def learning_job(job_id: str, user: AuthenticatedUser = AUTHENTICATED):
+    """How a lesson is getting on; the whole session once it is ready.
+
+    Asking never starts anything, so polling cannot duplicate work. A job
+    belonging to somebody else is a 404, the same as one that does not
+    exist — and so is one lost to a restart, which the browser reports as
+    an interrupted lesson.
+    """
+    found = learning_jobs.jobs.get(user.learner_id, job_id)
+    if found is None:
+        raise HTTPException(status_code=404, detail="No such learning job.")
+    return found
+
+
+@app.post(
+    "/learn/jobs/{job_id}/cancel", response_model=learning_jobs.LearningJobView
+)
+def cancel_learning_job(job_id: str, user: AuthenticatedUser = AUTHENTICATED):
+    """The learner went Home. Stop at the next stage boundary.
+
+    Best-effort by nature — a model call already in flight finishes — but
+    it stops the calls after it, and a job stopped before its last stage
+    stores no assessment and starts no video.
+    """
+    found = learning_jobs.jobs.cancel(user.learner_id, job_id)
+    if found is None:
+        raise HTTPException(status_code=404, detail="No such learning job.")
+    return found
+
+
+class ConceptProgressView(BaseModel):
+    """One concept on the profile page."""
+
+    concept_id: str
+    concept: str
+    # The learner model's estimate, 0..1, exactly as stored. The browser
+    # shows it as a percentage; it is not a completion figure.
+    mastery_score: float
+    attempts: int
+    active_misconceptions: int
+
+
+class ProfileResponse(BaseModel):
+    """What the profile page shows. Read-only, and only the caller's."""
+
+    email: str | None = None
+    current_level: str | None = None
+    total_attempts: int = 0
+    concepts: list[ConceptProgressView] = []
+
+
+@app.get("/profile", response_model=ProfileResponse)
+def profile(user: AuthenticatedUser = AUTHENTICATED):
+    """The signed-in learner's progress, concept by concept.
+
+    Straight from the learner model's store — PostgreSQL when a database
+    is configured — with the identity from the verified token and nowhere
+    else. There is no id in the path or the body to change.
+
+    A read and only a read: a learner who has never been taught anything
+    has no row, and asking for their profile does not create one. They
+    get an empty list, not a list of zeros, because a concept they never
+    studied is not a concept they scored nothing on.
+
+    Ordered most recently practised first, which is the order the history
+    already records.
+    """
+    try:
+        with session_scope():
+            found = learner_model.read_profile(user.learner_id)
+    except Exception as exc:
+        raise failed("profile", exc) from exc
+
+    if found is None:
+        return ProfileResponse(email=user.email)
+
+    recency: dict[str, int] = {}
+    for index, entry in enumerate(found.learning_history):
+        recency[entry.concept_id] = index
+
+    studied = [
+        progress for progress in found.concept_progress.values()
+        if progress.attempts > 0
+    ]
+    studied.sort(
+        key=lambda p: (-recency.get(p.concept_id, -1), p.concept.lower())
+    )
+
+    return ProfileResponse(
+        email=user.email,
+        current_level=found.current_level,
+        total_attempts=sum(p.attempts for p in studied),
+        concepts=[
+            ConceptProgressView(
+                concept_id=p.concept_id,
+                concept=p.concept,
+                mastery_score=p.mastery_score,
+                attempts=p.attempts,
+                active_misconceptions=sum(
+                    1 for m in p.misconceptions if m.status == "active"
+                ),
+            )
+            for p in studied
+        ],
+    )
 
 
 class RespondRequest(BaseModel):

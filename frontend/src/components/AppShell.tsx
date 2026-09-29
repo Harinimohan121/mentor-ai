@@ -25,6 +25,8 @@ interface Props {
    * otherwise it is just a name.
    */
   onBrand?: () => void;
+  /** Open the learner's profile. Omitted on the profile page itself. */
+  onProfile?: () => void;
   /** A wider page, for the landing page's side-by-side layout. */
   wide?: boolean;
   children: ReactNode;
@@ -35,6 +37,7 @@ export function AppShell({
   onSignOut,
   onHome,
   onBrand,
+  onProfile,
   wide = false,
   children,
 }: Props) {
@@ -74,6 +77,11 @@ export function AppShell({
         </div>
         {account && (
           <div className="learner-tag">
+            {onProfile && (
+              <button type="button" className="text-btn profile-link" onClick={onProfile}>
+                Profile
+              </button>
+            )}
             <span className="account-email">{account}</span>
             {onSignOut && (
               <button type="button" className="text-btn" onClick={onSignOut}>

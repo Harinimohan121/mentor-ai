@@ -127,6 +127,15 @@ def get_or_create_learner(learner_id: str) -> LearnerProfile:
     return profile
 
 
+def read_profile(learner_id: str) -> LearnerProfile | None:
+    """This learner's profile as stored, or None if they have none.
+
+    Unlike get_or_create_learner, never writes: looking at a profile is
+    not a reason to create one.
+    """
+    return store.load(learner_id)
+
+
 def reset() -> None:
     """Forget every learner. Used by tests to isolate cases.
 

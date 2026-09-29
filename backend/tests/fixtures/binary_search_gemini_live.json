@@ -1,0 +1,468 @@
+{
+  "title": "Mastering Binary Search",
+  "introduction": "Learn how to efficiently find a value in a sorted array by systematically halving the search space using low, high, and mid pointers.",
+  "scenes": [
+    {
+      "scene_id": "review_sorted_array",
+      "purpose": "setup",
+      "elements": [
+        {
+          "id": "array_0",
+          "kind": "array",
+          "value": "2",
+          "state": "default",
+          "parent_id": null,
+          "target_id": null
+        },
+        {
+          "id": "array_1",
+          "kind": "array",
+          "value": "5",
+          "state": "default",
+          "parent_id": null,
+          "target_id": null
+        },
+        {
+          "id": "array_2",
+          "kind": "array",
+          "value": "8",
+          "state": "default",
+          "parent_id": null,
+          "target_id": null
+        },
+        {
+          "id": "array_3",
+          "kind": "array",
+          "value": "12",
+          "state": "default",
+          "parent_id": null,
+          "target_id": null
+        },
+        {
+          "id": "array_4",
+          "kind": "array",
+          "value": "19",
+          "state": "default",
+          "parent_id": null,
+          "target_id": null
+        },
+        {
+          "id": "array_5",
+          "kind": "array",
+          "value": "23",
+          "state": "default",
+          "parent_id": null,
+          "target_id": null
+        },
+        {
+          "id": "array_6",
+          "kind": "array",
+          "value": "31",
+          "state": "default",
+          "parent_id": null,
+          "target_id": null
+        },
+        {
+          "id": "label_0",
+          "kind": "label",
+          "value": "Index 0",
+          "state": "default",
+          "parent_id": "array_0",
+          "target_id": null
+        },
+        {
+          "id": "label_6",
+          "kind": "label",
+          "value": "Index 6",
+          "state": "default",
+          "parent_id": "array_6",
+          "target_id": null
+        },
+        {
+          "id": "intro_text",
+          "kind": "text",
+          "value": "A sorted array with elements in ascending order.",
+          "state": "highlighted",
+          "parent_id": null,
+          "target_id": null
+        }
+      ],
+      "caption": "A sorted array ready for searching.",
+      "narration": "Before searching, we rely on the prerequisite that our array is strictly sorted in ascending order, meaning every element is greater than or equal to the one before it.",
+      "emphasis": "normal"
+    },
+    {
+      "scene_id": "set_bounds",
+      "purpose": "step",
+      "elements": [
+        {
+          "id": "array_0",
+          "kind": "array",
+          "value": "2",
+          "state": "highlighted",
+          "parent_id": null,
+          "target_id": null
+        },
+        {
+          "id": "array_1",
+          "kind": "array",
+          "value": "5",
+          "state": "default",
+          "parent_id": null,
+          "target_id": null
+        },
+        {
+          "id": "array_2",
+          "kind": "array",
+          "value": "8",
+          "state": "default",
+          "parent_id": null,
+          "target_id": null
+        },
+        {
+          "id": "array_3",
+          "kind": "array",
+          "value": "12",
+          "state": "default",
+          "parent_id": null,
+          "target_id": null
+        },
+        {
+          "id": "array_4",
+          "kind": "array",
+          "value": "19",
+          "state": "default",
+          "parent_id": null,
+          "target_id": null
+        },
+        {
+          "id": "array_5",
+          "kind": "array",
+          "value": "23",
+          "state": "default",
+          "parent_id": null,
+          "target_id": null
+        },
+        {
+          "id": "array_6",
+          "kind": "array",
+          "value": "31",
+          "state": "highlighted",
+          "parent_id": null,
+          "target_id": null
+        },
+        {
+          "id": "low_pointer",
+          "kind": "pointer",
+          "value": "low",
+          "state": "active",
+          "parent_id": null,
+          "target_id": "array_0"
+        },
+        {
+          "id": "high_pointer",
+          "kind": "pointer",
+          "value": "high",
+          "state": "active",
+          "parent_id": null,
+          "target_id": "array_6"
+        },
+        {
+          "id": "target_display",
+          "kind": "text",
+          "value": "Target: 23",
+          "state": "highlighted",
+          "parent_id": null,
+          "target_id": null
+        }
+      ],
+      "caption": "Low and high pointers bound the active search space.",
+      "narration": "We begin by setting our low pointer to the very beginning of the array and our high pointer to the very end. Our goal is to find the target value 23 within these bounds.",
+      "emphasis": "normal"
+    },
+    {
+      "scene_id": "calculate_mid",
+      "purpose": "step",
+      "elements": [
+        {
+          "id": "array_0",
+          "kind": "array",
+          "value": "2",
+          "state": "default",
+          "parent_id": null,
+          "target_id": null
+        },
+        {
+          "id": "array_1",
+          "kind": "array",
+          "value": "5",
+          "state": "default",
+          "parent_id": null,
+          "target_id": null
+        },
+        {
+          "id": "array_2",
+          "kind": "array",
+          "value": "8",
+          "state": "default",
+          "parent_id": null,
+          "target_id": null
+        },
+        {
+          "id": "array_3",
+          "kind": "array",
+          "value": "12",
+          "state": "highlighted",
+          "parent_id": null,
+          "target_id": null
+        },
+        {
+          "id": "array_4",
+          "kind": "array",
+          "value": "19",
+          "state": "default",
+          "parent_id": null,
+          "target_id": null
+        },
+        {
+          "id": "array_5",
+          "kind": "array",
+          "value": "23",
+          "state": "default",
+          "parent_id": null,
+          "target_id": null
+        },
+        {
+          "id": "array_6",
+          "kind": "array",
+          "value": "31",
+          "state": "default",
+          "parent_id": null,
+          "target_id": null
+        },
+        {
+          "id": "low_pointer",
+          "kind": "pointer",
+          "value": "low",
+          "state": "default",
+          "parent_id": null,
+          "target_id": "array_0"
+        },
+        {
+          "id": "high_pointer",
+          "kind": "pointer",
+          "value": "high",
+          "state": "default",
+          "parent_id": null,
+          "target_id": "array_6"
+        },
+        {
+          "id": "mid_pointer",
+          "kind": "pointer",
+          "value": "mid",
+          "state": "active",
+          "parent_id": null,
+          "target_id": "array_3"
+        },
+        {
+          "id": "target_display",
+          "kind": "text",
+          "value": "Target: 23",
+          "state": "default",
+          "parent_id": null,
+          "target_id": null
+        }
+      ],
+      "caption": "Find the middle index between low and high.",
+      "narration": "Next, we calculate the mid pointer halfway between low and high. Here, mid lands on index 3, holding the value 12.",
+      "emphasis": "normal"
+    },
+    {
+      "scene_id": "compare_and_halve",
+      "purpose": "step",
+      "elements": [
+        {
+          "id": "array_0",
+          "kind": "array",
+          "value": "2",
+          "state": "muted",
+          "parent_id": null,
+          "target_id": null
+        },
+        {
+          "id": "array_1",
+          "kind": "array",
+          "value": "5",
+          "state": "muted",
+          "parent_id": null,
+          "target_id": null
+        },
+        {
+          "id": "array_2",
+          "kind": "array",
+          "value": "8",
+          "state": "muted",
+          "parent_id": null,
+          "target_id": null
+        },
+        {
+          "id": "array_3",
+          "kind": "array",
+          "value": "12",
+          "state": "muted",
+          "parent_id": null,
+          "target_id": null
+        },
+        {
+          "id": "array_4",
+          "kind": "array",
+          "value": "19",
+          "state": "default",
+          "parent_id": null,
+          "target_id": null
+        },
+        {
+          "id": "array_5",
+          "kind": "array",
+          "value": "23",
+          "state": "highlighted",
+          "parent_id": null,
+          "target_id": null
+        },
+        {
+          "id": "array_6",
+          "kind": "array",
+          "value": "31",
+          "state": "default",
+          "parent_id": null,
+          "target_id": null
+        },
+        {
+          "id": "low_pointer",
+          "kind": "pointer",
+          "value": "low",
+          "state": "active",
+          "parent_id": null,
+          "target_id": "array_4"
+        },
+        {
+          "id": "high_pointer",
+          "kind": "pointer",
+          "value": "high",
+          "state": "default",
+          "parent_id": null,
+          "target_id": "array_6"
+        },
+        {
+          "id": "mid_pointer",
+          "kind": "pointer",
+          "value": "mid",
+          "state": "default",
+          "parent_id": null,
+          "target_id": "array_5"
+        },
+        {
+          "id": "target_display",
+          "kind": "text",
+          "value": "Target: 23",
+          "state": "default",
+          "parent_id": null,
+          "target_id": null
+        }
+      ],
+      "caption": "Compare target with mid and adjust low pointer.",
+      "narration": "Since our target 23 is greater than the middle value 12, we know the target must lie in the right half. We discard the left half by moving our low pointer just past mid.",
+      "emphasis": "key"
+    },
+    {
+      "scene_id": "find_target_result",
+      "purpose": "result",
+      "elements": [
+        {
+          "id": "array_4",
+          "kind": "array",
+          "value": "19",
+          "state": "muted",
+          "parent_id": null,
+          "target_id": null
+        },
+        {
+          "id": "array_5",
+          "kind": "array",
+          "value": "23",
+          "state": "highlighted",
+          "parent_id": null,
+          "target_id": null
+        },
+        {
+          "id": "array_6",
+          "kind": "array",
+          "value": "31",
+          "state": "muted",
+          "parent_id": null,
+          "target_id": null
+        },
+        {
+          "id": "low_pointer",
+          "kind": "pointer",
+          "value": "low",
+          "state": "default",
+          "parent_id": null,
+          "target_id": "array_5"
+        },
+        {
+          "id": "high_pointer",
+          "kind": "pointer",
+          "value": "high",
+          "state": "default",
+          "parent_id": null,
+          "target_id": "array_6"
+        },
+        {
+          "id": "mid_pointer",
+          "kind": "pointer",
+          "value": "mid",
+          "state": "active",
+          "parent_id": null,
+          "target_id": "array_5"
+        },
+        {
+          "id": "success_text",
+          "kind": "text",
+          "value": "Target Found!",
+          "state": "highlighted",
+          "parent_id": null,
+          "target_id": null
+        }
+      ],
+      "caption": "Mid pointer matches the target value.",
+      "narration": "Recalculating our pointers for the remaining elements places mid directly on 23. Because this matches our target, our search is successfully complete.",
+      "emphasis": "normal"
+    },
+    {
+      "scene_id": "termination_condition",
+      "purpose": "recap",
+      "elements": [
+        {
+          "id": "termination_rule",
+          "kind": "code",
+          "value": "while low <= high:",
+          "state": "highlighted",
+          "parent_id": null,
+          "target_id": null
+        },
+        {
+          "id": "termination_explanation",
+          "kind": "text",
+          "value": "If low exceeds high, the target is not in the array.",
+          "state": "default",
+          "parent_id": null,
+          "target_id": null
+        }
+      ],
+      "caption": "The loop runs as long as low does not exceed high.",
+      "narration": "To ensure our algorithm always halts, the binary search runs while low is less than or equal to high. If low ever surpasses high, it proves the target does not exist in the collection.",
+      "emphasis": "normal"
+    }
+  ]
+}

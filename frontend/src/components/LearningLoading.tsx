@@ -1,34 +1,32 @@
 import { useEffect, useState } from "react";
+import type { LessonProgress } from "../lib/learningJob";
+import { STAGE_LABELS, stageState } from "../lib/learningJob";
 import { isSlow, loadingNote } from "../lib/navigation";
 
 /**
- * Something honest to look at while /learn runs.
+ * Something true to look at while a lesson is prepared.
  *
- * The backend reports nothing until the whole lesson is ready — one
- * request, several model calls, no progress events. So this screen does
- * not pretend otherwise. It used to tick stages off on a five-second
- * timer, which showed "Writing the explanation" as done whether or not
- * anything had been written; now the stages are a description of what
- * Mentor does, with nothing marked complete, and the only thing that
- * moves is a clock that is actually true.
+ * The lesson is now a job on the server, and every poll says which
+ * stage it has actually reached — so, unlike before, stages can be shown
+ * as done and in progress, because the backend said so. Before the first
+ * answer arrives nothing is known, and nothing is marked.
  *
- * Model calls are slow and sometimes very slow, so the screen says so
- * once a wait becomes unusual, and there is always a way out: cancelling
- * abandons the request, and its result is ignored if it ever arrives.
+ * It used to tick stages off on a five-second timer, which showed
+ * "Writing the explanation" as done whether or not anything had been
+ * written. That is not coming back: `progress` is the only thing that
+ * moves a stage, and the clock is the only thing that moves on its own.
+ *
+ * There is always a way out. Cancelling abandons the wait, tells the
+ * server to stop at its next stage, and drops the result if it arrives.
  */
-
-const STAGES = [
-  "Working out which concept you're asking about",
-  "Writing an explanation and planning how to teach it",
-  "Designing the visual lesson",
-  "Writing questions to check your understanding",
-];
 
 interface Props {
   onCancel: () => void;
+  /** What the backend last reported; null until it has said anything. */
+  progress?: LessonProgress | null;
 }
 
-export function LearningLoading({ onCancel }: Props) {
+export function LearningLoading({ onCancel, progress = null }: Props) {
   const [elapsed, setElapsed] = useState(0);
 
   useEffect(() => {
@@ -45,7 +43,7 @@ export function LearningLoading({ onCancel }: Props) {
     <div className="loading appear">
       <div>
         <p className="eyebrow">Preparing your lesson</p>
-        <h2>Mentor is putting this together</h2>
+        <h2>Mentor is preparing your lesson</h2>
       </div>
 
       <div className="loading-indeterminate" aria-hidden="true">
@@ -54,15 +52,28 @@ export function LearningLoading({ onCancel }: Props) {
 
       <div>
         <p className="loading-heading">What Mentor is doing</p>
-        <ul className="loading-list">
-          {STAGES.map((stage) => (
-            <li key={stage}>{stage}</li>
-          ))}
-        </ul>
+        <ol className="loading-steps">
+          {STAGE_LABELS.map(([stage, label]) => {
+            const state = stageState(stage, progress);
+            return (
+              <li
+                key={stage}
+                className="loading-step"
+                // Only ever set from what the backend reported.
+                data-state={state === "pending" ? undefined : state}
+                aria-current={state === "active" ? "step" : undefined}
+              >
+                <span className="dot" aria-hidden="true" />
+                <span>{label}</span>
+                {state === "done" && <span className="sr-only"> — done</span>}
+              </li>
+            );
+          })}
+        </ol>
       </div>
 
       <p className="hint" role="status" aria-live="polite">
-        {loadingNote(elapsed)}
+        {progress ? loadingNote(elapsed) : "Starting…"}
       </p>
 
       <div className="loading-actions">

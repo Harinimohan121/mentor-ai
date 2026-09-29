@@ -171,6 +171,9 @@ cd backend
 .venv/Scripts/python tests/test_visual_lesson.py
 .venv/Scripts/python tests/test_video_renderer.py
 .venv/Scripts/python tests/test_video_motion.py
+.venv/Scripts/python tests/test_video_alignment.py
+.venv/Scripts/python tests/test_learning_jobs.py
+.venv/Scripts/python tests/test_profile.py
 .venv/Scripts/python tests/test_lesson_video.py
 .venv/Scripts/python tests/test_narration.py
 .venv/Scripts/python tests/test_video_jobs.py
@@ -178,7 +181,7 @@ cd backend
 .venv/Scripts/python tests/test_evaluation.py
 ```
 
-698 tests across fifteen scripts (the list above is the core; `for f in
+764 tests across eighteen scripts (the list above is the core; `for f in
 tests/test_*.py` below runs them all), none of which call Gemini **and none of which touch a database**. The agents are stubbed, and
 `tests/no_gemini.py` replaces the one function every route to the API passes
 through, so a test that reaches for the live model fails with *Real Gemini
@@ -195,7 +198,7 @@ The database is exercised by one file, which opts in explicitly and skips
 cleanly when `DATABASE_URL` is unset:
 
 ```bash
-.venv/Scripts/python tests/test_persistence.py   # 32 tests, real PostgreSQL
+.venv/Scripts/python tests/test_persistence.py   # 37 tests, real PostgreSQL
 ```
 
 Those are the only tests that need a connection, and every learner they create
@@ -205,7 +208,7 @@ or resets a schema.
 ```bash
 cd frontend
 npm run build      # type-checks and builds
-npm test           # 140 tests
+npm test           # 170 tests
 ```
 
 The frontend suite runs on Node's own test runner and adds no dependency.
@@ -471,6 +474,31 @@ failed `/learn` leaves now is an empty learner profile. A failed grading call
 in `/learn/respond` happens before the commit, so the attempt isn't counted
 and resubmitting is a first submission.
 
+**A lesson request answers at once.** `/learn` runs five model calls in
+sequence — 25 seconds in the last live run, well over a minute on a bad day —
+and returned nothing until the end. The browser now uses `POST /learn/jobs`,
+which answers `202` with a job handle in milliseconds (23 ms measured) and runs
+the same pipeline on an in-process worker, the same pattern as video jobs: no
+broker, no queue service. `GET /learn/jobs/{id}` reports the stage the
+orchestrator has actually reached (`analyzing`, `explaining`, `planning`,
+`visualizing`, `assessing`, `finishing`) — each is recorded at the moment it
+begins — and the whole session once it is ready. The loading screen marks a
+stage done or in progress only because the backend said so; before the first
+answer it marks nothing.
+
+Only the feedback is fast. The lesson takes exactly as long as Gemini takes.
+
+A job belongs to the learner who started it (anyone else gets `404`). An
+identical request while one is running returns the same job, so a double click
+cannot start a second pipeline; a different request supersedes the first.
+Going Home aborts the poll and calls `POST /learn/jobs/{id}/cancel`, which stops
+the pipeline at its next stage boundary — the model call in flight finishes,
+the ones after it don't happen — and a job stopped before its last stage stores
+no assessment and starts no video. Jobs live in memory, so a restart loses the
+ones in progress; the browser reports that as an interrupted lesson and offers
+to start again. `POST /learn` still exists and still returns a whole session
+in one request.
+
 **The browser only listens to its latest request.** Each lesson request and
 each submission goes through a gate: starting another request, or pressing
 Home, invalidates every earlier one, and a result arriving afterwards is
@@ -480,6 +508,37 @@ available while a lesson is being prepared. The loading screen describes what
 Mentor does without claiming any stage is finished, says so when a wait is
 unusually long, and gives up after three minutes with a clear message rather
 than looking frozen.
+
+### Getting around: Back, Home and Profile
+
+Back and Home are different controls that go to different places.
+
+- **Back**, above a lesson being read or watched, returns to that lesson's
+  text / video choice. It changes which view is on screen and nothing else:
+  the lesson, its assessment, answers ticked so far, a marked result and the
+  video job all stay, and nothing is requested — no Gemini call, no new job.
+- **Home**, in the header, leaves the lesson for the question box and cancels
+  anything still being prepared.
+- **Profile**, in the header, opens over whatever is on screen; its own Back
+  returns there. A lesson still being prepared carries on underneath.
+
+Navigation is still one piece of state in `App.tsx` — no router.
+
+### The profile page
+
+`GET /profile` returns the signed-in learner's progress, concept by concept.
+The identity is the verified token's; there is no id in the path, query or
+body. It reads the learner model's store — PostgreSQL when `DATABASE_URL` is
+set — through the same repository the adaptive loop writes, adds no table and
+writes nothing: looking at a profile never creates a learner row.
+
+Each concept shows `mastery_score × 100` as a percentage, the number of
+assessments behind it and any active misconceptions. The page calls it what it
+is — the learner model's estimate of what the learner has shown in their
+assessments, weighted toward the most recent — and not completion. A concept
+never assessed has no row and is not listed, so a new learner sees "No learning
+progress yet" instead of a list of zeros. The page fetches on every visit, so it
+shows what the last assessment left in the database.
 
 ### Verifying signup by hand
 
@@ -789,3 +848,25 @@ covering all nine element kinds renders to a finished MP4 in about 18 s.
 `tests/test_video_motion.py` (24 tests) covers the cascade order, the arrow
 draw-in, the ring only on a newly focused element, the glow's period and reuse,
 still scenes staying still, determinism and the frame count.
+
+### Alignment: what a real lesson exposed, and where each fix lives
+
+Checked against frames of real Gemini binary-search videos, not only fixtures.
+Each defect was fixed in the layer that caused it:
+
+| defect | cause | fixed in |
+|---|---|---|
+| pointer names at two heights in one row (`mid` 10px above `low`, swapping between scenes) | every element took its own state's lift, annotations included, while the pointer's tick stayed anchored to the target | drawing — annotations take no lift |
+| `low, high, mid` cut to `low, hig…` | a pointer's name was fitted to one line as wide as its cell | layout — annotation text is wrapped with the real font into one cell pitch, and rows under a target stack by real pixel height; the scene reserves exactly that |
+| an arrow's shaft through a wrapped pointer's words | a fixed one-third offset for the shaft | layout — one rule sets both the shaft's channel and the width the words may wrap into |
+| a group's outline through the pointer names under its array | group bounds counted only the members' own boxes | layout — what points at a member is framed with it |
+| the array 53px higher in one scene than the others | each scene centred on its own height | layout — consecutive scenes sharing content start at the same height |
+| a shrunk row drawn full size for the length of a transition | interpolation dropped `scale` and wrapped lines | interpolation |
+| `Index 0` / `Index 6` labels in full-width rows far below their cells | the live lesson attached them with `parent_id` (a cell, not a group) and no `target_id` | layout — an annotation parented by a content element is attached to it |
+| a highlighted phrase's glow drawn around the full 1136px row | the glow used the layout row, not the words | attention drawing — the glow hugs the measured lines |
+
+`tests/test_video_alignment.py` covers these, with two fixtures: the real lesson
+captured live during this work (`fixtures/binary_search_gemini_live.json`), and
+an earlier one rebuilt from frames of its video
+(`fixtures/binary_search_reconstructed.json` — a reconstruction, labelled as
+one, because its JSON was not kept).

@@ -27,6 +27,7 @@ flows; it should never import two agents itself and call them in sequence.
 """
 
 import logging
+from typing import Callable
 
 from app.agents.adaptation import decide_adaptation
 from app.agents.assessment import create_assessment, evaluate_assessment
@@ -72,7 +73,25 @@ from app.db.session import session_scope
 logger = logging.getLogger(__name__)
 
 
-def build_learning_session(learner_id: str, prompt: str) -> LearningSession:
+# The stages a lesson passes through, in order, as reported to whoever
+# asked to be told (see `on_stage` below). Named for what is happening,
+# not for which function runs, so the frontend can describe them without
+# knowing the agents' names.
+LEARNING_STAGES = (
+    "analyzing",     # Concept Analysis
+    "explaining",    # Concept Explanation
+    "planning",      # Learning Planner
+    "visualizing",   # Visual Explanation
+    "assessing",     # Assessment
+    "finishing",     # storing the assessment, requesting the video
+)
+
+
+def build_learning_session(
+    learner_id: str,
+    prompt: str,
+    on_stage: Callable[[str], None] | None = None,
+) -> LearningSession:
     """Teach a concept: analyze it, explain it, plan it, visualize it, ask about it.
 
     Both ways of learning the concept are produced. The learner picks
@@ -91,7 +110,16 @@ def build_learning_session(learner_id: str, prompt: str) -> LearningSession:
     this learner is new, but requesting a lesson is not evidence of
     learning — concept_progress stays empty until an assessment is graded
     in process_assessment_submission().
+
+    `on_stage` is told each stage as it begins — genuinely begins, at the
+    point the work starts, which is what lets a learning job report real
+    progress rather than a timer's guess. It may also raise to stop the
+    pipeline: it is called before every model call, so a lesson the
+    learner has abandoned stops spending quota at the next boundary, and
+    one stopped before "finishing" stores no assessment and requests no
+    video. The synchronous /learn passes nothing and is unaffected.
     """
+    stage = on_stage or (lambda _name: None)
     timings = Timings()
     event(observability.LEARNING_REQUEST_STARTED, learner_id=learner_id,
           prompt_characters=len(prompt))
@@ -104,6 +132,7 @@ def build_learning_session(learner_id: str, prompt: str) -> LearningSession:
     with session_scope():
         learner_context = build_learner_context(learner_id)
 
+    stage("analyzing")
     with timings.measure("concept_analysis"):
         concept = analyze_concept(prompt)
     event(observability.CONCEPT_ANALYZED, concept_id=concept.concept_id,
@@ -117,11 +146,13 @@ def build_learning_session(learner_id: str, prompt: str) -> LearningSession:
     with session_scope():
         concept_context = build_concept_context(learner_id, concept.concept_id)
 
+    stage("explaining")
     explanation = create_concept_explanation(
         concept,
         learner_context=learner_context,
         concept_context=concept_context,
     )
+    stage("planning")
     plan = create_learning_plan(
         concept,
         learner_context=learner_context,
@@ -130,6 +161,7 @@ def build_learning_session(learner_id: str, prompt: str) -> LearningSession:
     # The agent produces the full semantic lesson; the frames the
     # frontend draws are projected from it rather than generated
     # separately, so the two can never describe different teaching.
+    stage("visualizing")
     with timings.measure("visual_lesson"):
         visual_lesson = create_visual_lesson(concept, plan)
     visual_explanation = visual_lesson.for_frames()
@@ -140,6 +172,7 @@ def build_learning_session(learner_id: str, prompt: str) -> LearningSession:
     # already carries the concept, the plan and the written explanation;
     # adding the full scene graph would multiply its size for questions
     # that are about the teaching, not about the diagram's structure.
+    stage("assessing")
     assessment = create_assessment(
         concept,
         plan,
@@ -147,6 +180,11 @@ def build_learning_session(learner_id: str, prompt: str) -> LearningSession:
         explanation=explanation,
         concept_context=concept_context,
     )
+
+    # Last chance to stop. Past here the assessment is stored and a video
+    # job exists, so a lesson abandoned now is finished rather than left
+    # half-recorded.
+    stage("finishing")
 
     # The generated assessment carries its own answer key, so it stays
     # here; the learner gets the questions and a handle to the rest.

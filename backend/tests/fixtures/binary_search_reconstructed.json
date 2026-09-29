@@ -1,0 +1,85 @@
+{
+  "title": "Finding Values Quickly with Binary Search",
+  "introduction": "Binary search finds a value in a sorted list by repeatedly halving the range it searches.",
+  "scenes": [
+    {
+      "scene_id": "setup",
+      "purpose": "setup",
+      "caption": "Start with the whole sorted list.",
+      "narration": "Here is a sorted list of seven numbers, and we are looking for twenty-three. Low starts at the first element and high at the last.",
+      "elements": [
+        {"id": "range", "kind": "group", "value": "Search range", "state": "default"},
+        {"id": "c0", "kind": "array", "value": "3", "state": "default", "parent_id": "range"},
+        {"id": "c1", "kind": "array", "value": "7", "state": "default", "parent_id": "range"},
+        {"id": "c2", "kind": "array", "value": "11", "state": "default", "parent_id": "range"},
+        {"id": "c3", "kind": "array", "value": "19", "state": "default", "parent_id": "range"},
+        {"id": "c4", "kind": "array", "value": "23", "state": "default", "parent_id": "range"},
+        {"id": "c5", "kind": "array", "value": "31", "state": "default", "parent_id": "range"},
+        {"id": "c6", "kind": "array", "value": "42", "state": "default", "parent_id": "range"},
+        {"id": "low", "kind": "pointer", "value": "low", "state": "default", "target_id": "c0"},
+        {"id": "high", "kind": "pointer", "value": "high", "state": "default", "target_id": "c6"},
+        {"id": "target", "kind": "text", "value": "Target: 23", "state": "default"}
+      ]
+    },
+    {
+      "scene_id": "middle",
+      "purpose": "step",
+      "caption": "Locate the middle element of the current interval.",
+      "narration": "The middle of the range is index three, which holds nineteen.",
+      "emphasis": "key",
+      "elements": [
+        {"id": "range", "kind": "group", "value": "Search range", "state": "default"},
+        {"id": "c0", "kind": "array", "value": "3", "state": "default", "parent_id": "range"},
+        {"id": "c1", "kind": "array", "value": "7", "state": "default", "parent_id": "range"},
+        {"id": "c2", "kind": "array", "value": "11", "state": "default", "parent_id": "range"},
+        {"id": "c3", "kind": "array", "value": "19", "state": "highlighted", "parent_id": "range"},
+        {"id": "c4", "kind": "array", "value": "23", "state": "default", "parent_id": "range"},
+        {"id": "c5", "kind": "array", "value": "31", "state": "default", "parent_id": "range"},
+        {"id": "c6", "kind": "array", "value": "42", "state": "default", "parent_id": "range"},
+        {"id": "low", "kind": "pointer", "value": "low", "state": "default", "target_id": "c0"},
+        {"id": "mid", "kind": "pointer", "value": "mid", "state": "active", "target_id": "c3"},
+        {"id": "high", "kind": "pointer", "value": "high", "state": "default", "target_id": "c6"},
+        {"id": "target", "kind": "text", "value": "Target: 23", "state": "default"}
+      ]
+    },
+    {
+      "scene_id": "eliminate",
+      "purpose": "step",
+      "caption": "Compare target with middle and eliminate the lower half.",
+      "narration": "Nineteen is less than twenty-three, so the target must be to the right. Low moves past the middle.",
+      "emphasis": "key",
+      "elements": [
+        {"id": "range", "kind": "group", "value": "Search range", "state": "default"},
+        {"id": "c0", "kind": "array", "value": "3", "state": "muted"},
+        {"id": "c1", "kind": "array", "value": "7", "state": "muted"},
+        {"id": "c2", "kind": "array", "value": "11", "state": "muted"},
+        {"id": "c3", "kind": "array", "value": "19", "state": "muted"},
+        {"id": "c4", "kind": "array", "value": "23", "state": "default", "parent_id": "range"},
+        {"id": "c5", "kind": "array", "value": "31", "state": "default", "parent_id": "range"},
+        {"id": "c6", "kind": "array", "value": "42", "state": "default", "parent_id": "range"},
+        {"id": "mid", "kind": "pointer", "value": "mid", "state": "default", "target_id": "c3"},
+        {"id": "low", "kind": "pointer", "value": "low", "state": "active", "target_id": "c4"},
+        {"id": "high", "kind": "pointer", "value": "high", "state": "default", "target_id": "c6"},
+        {"id": "target", "kind": "text", "value": "Target: 23", "state": "default"}
+      ]
+    },
+    {
+      "scene_id": "found",
+      "purpose": "result",
+      "caption": "Repeat until the target is found.",
+      "narration": "The range narrows until low, high and mid all point at twenty-three: found.",
+      "elements": [
+        {"id": "c0", "kind": "array", "value": "3", "state": "muted"},
+        {"id": "c1", "kind": "array", "value": "7", "state": "muted"},
+        {"id": "c2", "kind": "array", "value": "11", "state": "muted"},
+        {"id": "c3", "kind": "array", "value": "19", "state": "muted"},
+        {"id": "c4", "kind": "array", "value": "23", "state": "highlighted"},
+        {"id": "c5", "kind": "array", "value": "31", "state": "muted"},
+        {"id": "c6", "kind": "array", "value": "42", "state": "muted"},
+        {"id": "low", "kind": "pointer", "value": "low, high, mid", "state": "active", "target_id": "c4"},
+        {"id": "note", "kind": "arrow", "value": "found", "state": "default", "target_id": "c4"},
+        {"id": "target", "kind": "text", "value": "Target: 23", "state": "default"}
+      ]
+    }
+  ]
+}

@@ -20,8 +20,27 @@ export type Phase = "input" | "loading" | "session";
  * longer a reason to trap them on a loading screen that can run for a
  * minute or more when the model is slow.
  */
-export function showsHome(phase: Phase): boolean {
-  return phase === "session" || phase === "loading";
+export function showsHome(phase: Phase, profileOpen = false): boolean {
+  return profileOpen || phase === "session" || phase === "loading";
+}
+
+/** How a learner is taking in the current lesson, once they have chosen. */
+export type LessonMode = "text" | "visual";
+
+/**
+ * What Back does from the text or video view: return to the choice.
+ *
+ * Back and Home are different on purpose. Home abandons the lesson and
+ * returns to the question box. Back keeps everything — the lesson, the
+ * answers ticked so far, a marked result, the video job — and changes
+ * exactly one thing: which view of it is on screen. Written as a
+ * function of the whole state so a test can hold it to that: whatever
+ * goes in comes out untouched, except the mode.
+ */
+export function backToLessonOptions<T extends { mode: LessonMode | null }>(
+  state: T,
+): T {
+  return { ...state, mode: null };
 }
 
 /**

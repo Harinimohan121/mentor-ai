@@ -30,6 +30,10 @@ import {
 } from "../components/AuthScreen";
 import { ConceptExplanationView } from "../components/ConceptExplanationView";
 import { Landing } from "../components/Landing";
+import { LessonModeBar } from "../components/LessonModeBar";
+import { ProfileContent } from "../components/ProfileView";
+import type { ProfileLoad } from "../components/ProfileView";
+import type { LessonProgress } from "../lib/learningJob";
 import { LearningJourney } from "../components/LearningJourney";
 import { LearningLoading } from "../components/LearningLoading";
 import { LearningPlanView } from "../components/LearningPlanView";
@@ -196,6 +200,32 @@ export function renderShellWithBrand(withBrand: boolean, wide: boolean): string 
       account={null}
       onBrand={withBrand ? () => {} : undefined}
       wide={wide}
+    >
+      <p>content</p>
+    </AppShell>,
+  );
+}
+
+export function renderLoadingAt(progress: LessonProgress | null): string {
+  return html(<LearningLoading onCancel={() => {}} progress={progress} />);
+}
+
+export function renderModeBar(mode: "text" | "visual"): string {
+  return html(<LessonModeBar mode={mode} onSwitch={() => {}} onBack={() => {}} />);
+}
+
+export function renderProfile(load: ProfileLoad, account: string | null): string {
+  return html(
+    <ProfileContent account={account} load={load} onBack={() => {}} onRetry={() => {}} />,
+  );
+}
+
+export function renderShellWithProfile(withProfile: boolean): string {
+  return html(
+    <AppShell
+      account="learner@example.test"
+      onSignOut={() => {}}
+      onProfile={withProfile ? () => {} : undefined}
     >
       <p>content</p>
     </AppShell>,

@@ -1108,6 +1108,135 @@ def test_a_learn_that_fails_upstream_leaves_no_rows_behind():
 
 
 # --------------------------------------------------------------------------
+# the profile page reads PostgreSQL, and only the caller's rows
+# --------------------------------------------------------------------------
+
+def profile_of(learner_id: str) -> dict:
+    import authenticated
+
+    client = authenticated.sign_in(authenticated.user(learner_id))
+    try:
+        response = client.get("/profile")
+        assert response.status_code == 200, response.text
+        return response.json()
+    finally:
+        authenticated.sign_out()
+
+
+def test_the_profile_shows_exactly_what_postgresql_holds():
+    import sqlalchemy as sa
+
+    from app.db.models import ConceptProgressRow
+    from app.db.session import current_session
+
+    learner_id = new_learner()
+    try:
+        record(learner_id, "Binary Search", 0.5, "partial")
+        record(learner_id, "Binary Search", 1.0, "mastered")
+        record(learner_id, "Linked Lists", 0.25, "struggling")
+
+        with scope():
+            rows = {
+                row.concept: (row.mastery_score, row.attempts)
+                for row in current_session().scalars(
+                    sa.select(ConceptProgressRow).where(
+                        ConceptProgressRow.user_id == uuid.UUID(learner_id)
+                    )
+                )
+            }
+
+        shown = {
+            c["concept"]: (c["mastery_score"], c["attempts"])
+            for c in profile_of(learner_id)["concepts"]
+        }
+        assert shown == rows, (shown, rows)
+        # And the stored value is the learner model's blend, 0.6*1.0 + 0.4*0.5.
+        assert shown["Binary Search"] == (0.8, 2)
+    finally:
+        remove(learner_id)
+
+
+def test_the_profile_changes_when_postgresql_does():
+    """No cached copy: the next read reflects the next attempt."""
+    learner_id = new_learner()
+    try:
+        record(learner_id, "Stacks", 0.4, "struggling")
+        before = profile_of(learner_id)["concepts"][0]["mastery_score"]
+        record(learner_id, "Stacks", 0.9, "mastered")
+        after = profile_of(learner_id)["concepts"][0]["mastery_score"]
+        assert before == 0.4
+        assert after == round(0.6 * 0.9 + 0.4 * 0.4, 4)
+    finally:
+        remove(learner_id)
+
+
+def test_one_learners_profile_never_shows_anothers_rows():
+    first, second = new_learner(), new_learner()
+    try:
+        record(first, "Graphs", 0.9, "mastered")
+        record(second, "Queues", 0.6, "partial")
+        assert [c["concept"] for c in profile_of(first)["concepts"]] == ["Graphs"]
+        assert [c["concept"] for c in profile_of(second)["concepts"]] == ["Queues"]
+    finally:
+        remove(first)
+        remove(second)
+
+
+def test_reading_an_empty_profile_writes_no_row():
+    from app.db.models import Learner
+    from app.db.session import current_session
+
+    learner_id = new_learner()
+    try:
+        body = profile_of(learner_id)
+        assert body["concepts"] == []
+        with scope():
+            assert current_session().get(Learner, uuid.UUID(learner_id)) is None, (
+                "looking at a profile created a learner row")
+    finally:
+        remove(learner_id)
+
+
+def test_a_lesson_abandoned_midway_leaves_no_assessment_row():
+    """A cancelled learning job stops before it stores anything."""
+    import sqlalchemy as sa
+
+    import test_reliability as harness
+    from app.db.models import AssessmentRow, VideoJobRow
+    from app.db.session import current_session
+    from app.orchestration import orchestrator
+    from app.services.learning_jobs import LearningCancelled
+
+    learner_id = new_learner()
+    harness.install_stubs()
+
+    def stop_before_assessing(name):
+        if name == "assessing":
+            raise LearningCancelled(name)
+
+    try:
+        try:
+            orchestrator.build_learning_session(
+                learner_id, "binary search", on_stage=stop_before_assessing
+            )
+        except LearningCancelled:
+            pass
+        else:
+            raise AssertionError("the pipeline did not stop")
+
+        with scope():
+            session = current_session()
+            user = uuid.UUID(learner_id)
+            for model in (AssessmentRow, VideoJobRow):
+                count = session.scalar(
+                    sa.select(sa.func.count()).select_from(model)
+                    .where(model.user_id == user))
+                assert count == 0, f"{model.__tablename__} has a row"
+    finally:
+        remove(learner_id)
+
+
+# --------------------------------------------------------------------------
 # the guard itself
 # --------------------------------------------------------------------------
 

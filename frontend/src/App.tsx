@@ -2,7 +2,6 @@ import { useEffect, useRef, useState } from "react";
 import {
   MentorApiError,
   correlationId,
-  startLearning,
   submitAssessment,
 } from "./api/mentorApi";
 import type {
@@ -24,6 +23,8 @@ import { LearningJourney } from "./components/LearningJourney";
 import { LearningLoading } from "./components/LearningLoading";
 import { LearningModeChoice } from "./components/LearningModeChoice";
 import type { LearningMode } from "./components/LearningModeChoice";
+import { LessonModeBar } from "./components/LessonModeBar";
+import { ProfileView } from "./components/ProfileView";
 import { LearningPlanView } from "./components/LearningPlanView";
 import { MentorUnderstands } from "./components/MentorUnderstands";
 import { NextLessonView } from "./components/NextLessonView";
@@ -32,7 +33,13 @@ import { useLessonVideo } from "./components/useLessonVideo";
 import { VisualExplanationView } from "./components/VisualExplanationView";
 import { describeLearnFailure, isCancellation } from "./lib/failures";
 import type { FailureView } from "./lib/failures";
-import { LEARN_TIMEOUT_MS, showsHome } from "./lib/navigation";
+import { prepareLesson } from "./lib/learningJob";
+import type { LessonProgress } from "./lib/learningJob";
+import {
+  LEARN_TIMEOUT_MS,
+  backToLessonOptions,
+  showsHome,
+} from "./lib/navigation";
 import type { Phase } from "./lib/navigation";
 import { nextLessonView } from "./lib/nextLesson";
 import { displayName, phaseFor, userId } from "./lib/session";
@@ -64,7 +71,12 @@ import {
  * have been ticked, and how a failed request should be offered back.
  *
  * The flow:
- *   landing -> sign in -> input -> loading -> understand -> learn (text | visual)
+ *   landing -> sign in -> input -> loading (a job, polled) -> understand
+ *   -> choose text | video -> Back returns to the choice
+ *
+ * Profile opens over whatever is on screen and Back returns to it; Home
+ * from anywhere is the question box. In full, the older description:
+ *   sign in -> input -> loading -> understand -> learn (text | visual)
  *   -> submit -> review -> adaptation -> next lesson (generated,
  *   not_required or unavailable)
  *
@@ -99,6 +111,13 @@ export default function App() {
   const [authMode, setAuthMode] = useState<AuthMode>("sign-in");
 
   const [phase, setPhase] = useState<Phase>("input");
+  // What the backend last said about the lesson being prepared. Only
+  // ever set from a poll of the real job, never from a timer.
+  const [progress, setProgress] = useState<LessonProgress | null>(null);
+  // The profile opens over whatever is on screen rather than replacing
+  // it, so Back from the profile returns to exactly that — a lesson in
+  // progress, or one still being prepared, carries on underneath.
+  const [profileOpen, setProfileOpen] = useState(false);
   const [hasLearnedBefore, setHasLearnedBefore] = useState(false);
 
   const [request, setRequest] = useState("");
@@ -177,13 +196,23 @@ export default function App() {
     setRequest(prompt);
     setStartError(null);
     clearSession();
+    setProgress(null);
     setPhase("loading");
 
     // The prompt goes as typed. No parsing, no concept detection, and no
     // identity: the access token says who is asking.
+    //
+    // The server answers at once with a job and this polls it, so the
+    // loading screen shows the stage the lesson has really reached
+    // within a second instead of a blank wait. The gate is unchanged:
+    // it still owns the deadline, and a result — or a progress report —
+    // from a request the learner has left is dropped.
     const result = await guarded(
       learnGate.current,
-      (signal) => startLearning(prompt, signal),
+      (signal) =>
+        prepareLesson(prompt, signal, (reported) => {
+          if (!signal.aborted) setProgress(reported);
+        }),
       LEARN_TIMEOUT_MS,
     );
 
@@ -265,6 +294,27 @@ export default function App() {
     // Home is never undone by a response arriving afterwards.
     learnGate.current.cancel();
     handleLearnSomethingElse();
+    setProfileOpen(false);
+    window.scrollTo({ top: 0 });
+  }
+
+  /**
+   * From the text or video view back to this lesson's choice.
+   *
+   * Not Home. Nothing is cancelled, cleared or requested: the lesson,
+   * its assessment, the answers ticked so far and the video job all
+   * stay, and only the view changes. The video's poll carries on too —
+   * it follows the lesson, not the screen — so choosing Video again
+   * finds it where it was.
+   */
+  function handleBackToOptions() {
+    setMode((current) => backToLessonOptions({ mode: current }).mode);
+    window.scrollTo({ top: 0 });
+  }
+
+  function openProfile() {
+    setLanding(false);
+    setProfileOpen(true);
     window.scrollTo({ top: 0 });
   }
 
@@ -301,6 +351,7 @@ export default function App() {
     setRequest("");
     setStartError(null);
     setHasLearnedBefore(false);
+    setProfileOpen(false);
     setLanding(true);
     await signOut();
   }
@@ -360,9 +411,33 @@ export default function App() {
     );
   }
 
+  if (profileOpen) {
+    return (
+      <AppShell
+        account={displayName(session)}
+        onSignOut={handleSignOut}
+        onHome={handleHome}
+        onBrand={handleAbout}
+      >
+        <ProfileView
+          account={displayName(session)}
+          onBack={() => {
+            setProfileOpen(false);
+            window.scrollTo({ top: 0 });
+          }}
+        />
+      </AppShell>
+    );
+  }
+
   if (landing && phase === "input") {
     return (
-      <AppShell account={displayName(session)} onSignOut={handleSignOut} wide>
+      <AppShell
+        account={displayName(session)}
+        onSignOut={handleSignOut}
+        onProfile={openProfile}
+        wide
+      >
         <Landing signedIn onStart={() => setLanding(false)} />
       </AppShell>
     );
@@ -374,8 +449,11 @@ export default function App() {
       onSignOut={handleSignOut}
       onHome={showsHome(phase) ? handleHome : undefined}
       onBrand={handleAbout}
+      onProfile={openProfile}
     >
-      {phase === "loading" && <LearningLoading onCancel={handleHome} />}
+      {phase === "loading" && (
+        <LearningLoading onCancel={handleHome} progress={progress} />
+      )}
 
       {phase === "input" && (
         <>
@@ -418,22 +496,11 @@ export default function App() {
           {learning && (
             <>
               <section className="appear">
-                <div className="mode-bar">
-                  <p className="eyebrow eyebrow-flush">
-                    {mode === "text"
-                      ? "Reading it through"
-                      : "Watching it happen"}
-                  </p>
-                  <button
-                    type="button"
-                    className="text-btn"
-                    onClick={() => setMode(mode === "text" ? "visual" : "text")}
-                  >
-                    {mode === "text"
-                      ? "Watch it instead →"
-                      : "Read it instead →"}
-                  </button>
-                </div>
+                <LessonModeBar
+                  mode={mode}
+                  onSwitch={() => setMode(mode === "text" ? "visual" : "text")}
+                  onBack={handleBackToOptions}
+                />
 
                 {mode === "text" ? (
                   <ConceptExplanationView explanation={lesson.explanation} />

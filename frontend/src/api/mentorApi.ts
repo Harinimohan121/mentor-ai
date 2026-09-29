@@ -23,6 +23,8 @@
 import { accessToken } from "../lib/supabase.ts";
 import type {
   AdaptationOutcome,
+  LearnerProfileView,
+  LearningJob,
   LearningSession,
   LearnRequest,
   LessonEvaluation,
@@ -205,13 +207,33 @@ async function post<TRequest, TResponse>(
   failureMessage: string,
   signal?: AbortSignal,
 ): Promise<TResponse> {
+  return send<TResponse>("POST", path, failureMessage, signal, body);
+}
+
+async function get<TResponse>(
+  path: string,
+  failureMessage: string,
+  signal?: AbortSignal,
+): Promise<TResponse> {
+  return send<TResponse>("GET", path, failureMessage, signal);
+}
+
+async function send<TResponse>(
+  method: "GET" | "POST",
+  path: string,
+  failureMessage: string,
+  signal?: AbortSignal,
+  body?: unknown,
+): Promise<TResponse> {
   let response: Response;
 
   try {
     response = await fetch(`${BASE_URL}${path}`, {
-      method: "POST",
-      headers: await authorized({ "Content-Type": "application/json" }),
-      body: JSON.stringify(body),
+      method,
+      headers: await authorized(
+        body === undefined ? {} : { "Content-Type": "application/json" },
+      ),
+      body: body === undefined ? undefined : JSON.stringify(body),
       signal,
     });
   } catch (cause) {
@@ -290,6 +312,79 @@ export function startLearning(
     "/learn",
     request,
     "We couldn't create this learning session. Please try again.",
+    signal,
+  );
+}
+
+/**
+ * Start preparing a lesson, and get a handle back at once.
+ *
+ * The same pipeline as startLearning, run on the server's worker rather
+ * than inside this request — so this answers in milliseconds with a job
+ * the browser then polls, instead of holding the connection open for the
+ * forty seconds the lesson takes. Nothing about the lesson is faster;
+ * knowing it has started, and what stage it is at, is.
+ */
+export function startLearningJob(
+  prompt: string,
+  signal?: AbortSignal,
+): Promise<LearningJob> {
+  const request: LearnRequest = { prompt };
+  return post<LearnRequest, LearningJob>(
+    "/learn/jobs",
+    request,
+    "We couldn't start preparing this lesson. Please try again.",
+    signal,
+  );
+}
+
+/**
+ * How a lesson being prepared is getting on. Asking starts nothing.
+ *
+ * A 404 means the server has no such job — it restarted, and the job
+ * with it — which the caller reports as an interrupted lesson.
+ */
+export function fetchLearningJob(
+  jobId: string,
+  signal?: AbortSignal,
+): Promise<LearningJob> {
+  return get<LearningJob>(
+    `/learn/jobs/${encodeURIComponent(jobId)}`,
+    "We couldn't check on your lesson. Please try again.",
+    signal,
+  );
+}
+
+/**
+ * Tell the server the learner has moved on. Best-effort, never throws.
+ *
+ * The model call in flight finishes regardless; this stops the ones
+ * after it. Nothing on screen waits for the answer.
+ */
+export async function cancelLearningJob(jobId: string): Promise<void> {
+  try {
+    await post<Record<string, never>, LearningJob>(
+      `/learn/jobs/${encodeURIComponent(jobId)}/cancel`,
+      {},
+      "",
+    );
+  } catch {
+    // Already finished, already gone, or unreachable — none of which the
+    // learner needs to hear about.
+  }
+}
+
+/**
+ * The signed-in learner's progress, concept by concept.
+ *
+ * Nothing identifies the learner but the token: there is no id to send,
+ * so there is none to change. Fetched each time the profile opens, so
+ * it reflects the last assessment rather than a copy kept here.
+ */
+export function fetchProfile(signal?: AbortSignal): Promise<LearnerProfileView> {
+  return get<LearnerProfileView>(
+    "/profile",
+    "We couldn't load your profile. Please try again.",
     signal,
   );
 }

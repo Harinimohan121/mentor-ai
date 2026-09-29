@@ -384,3 +384,54 @@ export interface RespondRequest {
   visual_explanation: VisualExplanation;
   submission: AssessmentSubmission;
 }
+
+/** Where a lesson being prepared has got to, as the backend reports it. */
+export type LearningStage =
+  | "analyzing"
+  | "explaining"
+  | "planning"
+  | "visualizing"
+  | "assessing"
+  | "finishing";
+
+export type LearningJobStatus =
+  | "queued"
+  | "working"
+  | "ready"
+  | "failed"
+  | "cancelled";
+
+/**
+ * Response of POST /learn/jobs and GET /learn/jobs/{id}.
+ *
+ * `stage` and `stages_completed` are reported by the orchestrator as
+ * each stage genuinely begins, so they can be shown as progress without
+ * inventing any. `session` is present only once the job is ready.
+ */
+export interface LearningJob {
+  job_id: string;
+  status: LearningJobStatus;
+  stage: LearningStage | null;
+  stages_completed: LearningStage[];
+  elapsed_seconds: number;
+  session: LearningSession | null;
+  failure: { code: string; message: string; retryable: boolean } | null;
+}
+
+/** One concept on the profile page, as GET /profile returns it. */
+export interface ProfileConcept {
+  concept_id: string;
+  concept: string;
+  /** The learner model's mastery estimate, 0..1. */
+  mastery_score: number;
+  attempts: number;
+  active_misconceptions: number;
+}
+
+/** Response of GET /profile. Only ever the signed-in learner's. */
+export interface LearnerProfileView {
+  email: string | null;
+  current_level: string | null;
+  total_attempts: number;
+  concepts: ProfileConcept[];
+}

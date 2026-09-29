@@ -338,14 +338,53 @@ def _draw_text(draw, element, config, style, alpha, box):
         )
 
 
+def _annotation_lines(element, font, box) -> list[str]:
+    """The lines an annotation draws: layout's, or one fitted line.
+
+    Layout wraps annotation text with this same font, so `lines` is what
+    should be drawn. The fallback is for an element placed without them
+    (a pointer with no target), which keeps the old single-line fit.
+    """
+    lines = list(getattr(element, "lines", ()) or ())
+    if lines:
+        return [_fit_single_line(line, font, box.width) for line in lines]
+    return [_fit_single_line(element.value, font, box.width)]
+
+
+def _annotation_line_height(config, element) -> int:
+    return max(12, round(config.attached_line_height * getattr(element, "scale", 1.0)))
+
+
+def _draw_lines_up_from(draw, box, lines, baseline, line_height, font, colour):
+    """Lines centred on the box, the LAST one sitting on `baseline`.
+
+    How a pointer's and an arrow's names are set: the mark is above, the
+    words hang under it, and extra lines grow the block downward from a
+    first line that stays where a one-line name would put it.
+    """
+    first = baseline - (len(lines) - 1) * line_height
+    for index, line in enumerate(lines):
+        draw.text(
+            (box.center_x, first + index * line_height),
+            line, font=font, fill=colour, anchor="ms",
+        )
+
+
 def _draw_label(draw, element, config, style, alpha, box):
     font = _font(_scaled(config.attached_size, element, 10))
+    lines = _annotation_lines(element, font, box)
+    line_height = _annotation_line_height(config, element)
     # The label's own colour, not its border's: on white a border grey
     # light enough to frame a box is too light to read as words.
-    _draw_centred(
-        draw, box, _fit_single_line(element.value, font, box.width),
-        font, _rgba(TEXT_MUTED, alpha),
-    )
+    # Centred as a block in its first row's position, growing downward,
+    # so a one-line label sits exactly where it always did.
+    first_row = config.attached_height * getattr(element, "scale", 1.0)
+    top_centre = box.y + first_row / 2
+    for index, line in enumerate(lines):
+        draw.text(
+            (box.center_x, round(top_centre + index * line_height)),
+            line, font=font, fill=_rgba(TEXT_MUTED, alpha), anchor="mm",
+        )
     target = element.target_box
     if target is None:
         return
@@ -396,12 +435,11 @@ def _draw_pointer(draw, element, config, style, alpha, box):
         fill=colour,
     )
     font = _font(_scaled(config.attached_size, element, 10))
-    draw.text(
-        (box.center_x, box.bottom - 2),
-        # Fitted to the box rather than to the box plus a bonus: the
-        # bonus let a long name run over its neighbours.
-        _fit_single_line(element.value, font, box.width),
-        font=font, fill=colour, anchor="ms",
+    # Wrapped by layout to the width it was given, never cut: 'low, high,
+    # mid' used to be fitted to one 88-pixel line as 'low, hig…'.
+    _draw_lines_up_from(
+        draw, box, _annotation_lines(element, font, box), box.bottom - 2,
+        _annotation_line_height(config, element), font, colour,
     )
 
 
@@ -426,10 +464,9 @@ def _draw_arrow(draw, element, config, style, alpha, box):
         )
 
     font = _font(_scaled(config.attached_size, element, 10))
-    draw.text(
-        (box.center_x, box.bottom),
-        _fit_single_line(element.value, font, box.width),
-        font=font, fill=colour, anchor="ms",
+    _draw_lines_up_from(
+        draw, box, _annotation_lines(element, font, box), box.bottom,
+        _annotation_line_height(config, element), font, colour,
     )
 
 
@@ -566,6 +603,12 @@ def _draw_group(draw, element, config, style, alpha, box):
 
 # One dispatch point. A new primitive is a function plus an entry here;
 # nothing in the rendering loop has to change.
+# The type size prose is drawn at, for measuring where its words end.
+TEXT_SIZE_FOR_EXTENT = VideoRenderConfig().text_size
+
+# The kinds that point at something else. They take no lift of their own.
+ANNOTATION_KINDS = frozenset({"pointer", "label", "arrow"})
+
 DRAWERS: dict[str, Callable] = {
     "array": _draw_array,
     "text": _draw_text,
@@ -602,7 +645,14 @@ def _draw_element(
             f"registered; known kinds are {sorted(DRAWERS)}"
         )
 
-    box = Box(element.box.x, element.box.y + style.lift,
+    # Lift is emphasis for the thing being pointed at, not for what points
+    # at it. It used to apply to every kind, so a pointer whose own state
+    # was 'active' had its name raised ten pixels while its tick stayed
+    # anchored to the target — in a real binary-search lesson, 'mid' and
+    # 'low' sat at different heights in the same row, and swapped heights
+    # from one scene to the next. Annotations now keep one baseline.
+    lift = 0 if element.kind in ANNOTATION_KINDS else style.lift
+    box = Box(element.box.x, element.box.y + lift,
               element.box.width, element.box.height)
     drawer(draw, element, config, style, opacity * style.opacity, box)
 
@@ -777,6 +827,8 @@ def _draw_attention(
         colour = OK if element.state == "active" else ACCENT
         box = Box(element.box.x, element.box.y + style.lift,
                   element.box.width, element.box.height)
+        if element.kind == "text":
+            box = _text_extent(element, box)
         round_shape = element.kind == "node"
 
         if effect.halo > 0:
@@ -791,6 +843,23 @@ def _draw_attention(
                      _rgba(colour, 0.65 * (1.0 - effect.ping)), 3)
 
     canvas.alpha_composite(layer)
+
+
+def _text_extent(element: PlacedElement, box: Box) -> Box:
+    """The part of a text row the words actually occupy, plus a margin.
+
+    A text element is laid out as a full-width row, which is right for
+    wrapping and wrong for emphasis: its glow was drawn around all 1136
+    pixels, so 'Target: 23' sat small in the middle of a frame-wide box.
+    The glow now hugs the measured lines, centred as the drawer centres
+    them.
+    """
+    size = _scaled(TEXT_SIZE_FOR_EXTENT, element, 14)
+    font = _font(size)
+    lines = list(element.lines) or [element.value]
+    widest = max((font.getlength(line) for line in lines), default=0)
+    width = min(box.width, round(widest) + 36)
+    return Box(box.center_x - width // 2, box.y, width, box.height)
 
 
 def _outline(draw, box: Box, spread: int, round_shape: bool, colour, width: int):

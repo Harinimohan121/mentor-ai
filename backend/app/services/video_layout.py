@@ -108,6 +108,14 @@ class VideoRenderConfig:
 
     attachment_gap: int = 18
     attached_height: int = 34
+    # Each further line of a wrapped annotation adds this much. A pointer
+    # carrying 'low, high, mid' — which is how a real binary-search lesson
+    # marks the cell where all three meet — used to be cut to 'low, hig…'
+    # in a single line; it now wraps, and the rows below make room.
+    attached_line_height: int = 24
+    # Past this the last line is elided. Three lines of a name under a cell
+    # is already a caption's job.
+    max_annotation_lines: int = 3
     text_row_height: int = 52
     text_row_gap: int = 14
 
@@ -262,6 +270,9 @@ class SceneLayout:
     caption: str
     emphasis: str
     elements: tuple[PlacedElement, ...] = ()
+    # Where the first band starts. Recorded so layout_lesson can line up
+    # consecutive scenes that share content (see there).
+    top: int = 0
 
     def by_id(self) -> dict[str, PlacedElement]:
         return {element.id: element for element in self.elements}
@@ -651,6 +662,182 @@ def annotation_slots(attached: list[LessonElement]) -> dict[str, int]:
     return slots
 
 
+def annotation_width(
+    target: Box, config: VideoRenderConfig, scale: float = 1.0
+) -> int:
+    """How wide an annotation under `target` may be without meeting its neighbour's.
+
+    One cell pitch: the target's own width plus the gap to the next. Two
+    adjacent cells' annotations are exactly one pitch apart, so at this
+    width they meet and never overlap. A wide target — a text row, a code
+    panel — offers correspondingly more.
+
+    The pointer used to get only the cell's own width, 88 pixels, which is
+    where 'low, high, mid' lost its last word.
+    """
+    pitch = round((config.cell_width + config.cell_gap) * scale)
+    return max(pitch, target.width + round(config.cell_gap * scale))
+
+
+def annotation_font_size(config: VideoRenderConfig, scale: float = 1.0) -> int:
+    """The type size an annotation is drawn at. The drawers use the same."""
+    return max(10, round(config.attached_size * scale))
+
+
+def annotation_lines(
+    value: str,
+    width: int,
+    config: VideoRenderConfig,
+    measure=None,
+    scale: float = 1.0,
+    max_lines: int | None = None,
+) -> list[str]:
+    """An annotation's text, wrapped to its width with the real font.
+
+    Wrapped rather than truncated: meaningful words are never dropped to
+    keep an annotation on one line. Only past `max_lines` is the rest
+    elided, visibly, with the ellipsis on the last line kept.
+    """
+    cap = max_lines or config.max_annotation_lines
+    size = annotation_font_size(config, scale)
+    lines = wrap_to_width(value, size, max(1, width - 6), measure) or [""]
+    if len(lines) <= cap:
+        return lines
+    kept = lines[: cap - 1]
+    kept.append(f"{lines[cap - 1]} …")
+    return kept
+
+
+def annotation_height(
+    line_count: int, config: VideoRenderConfig, scale: float = 1.0
+) -> int:
+    """The height of an annotation box holding this many lines."""
+    first = round(config.attached_height * scale)
+    more = max(12, round(config.attached_line_height * scale))
+    return first + max(0, line_count - 1) * more
+
+
+def arrow_channel(target_width: int) -> tuple[int, int]:
+    """Where an arrow's shaft runs when words already hang under its target.
+
+    Returns (shift, text_width): the shaft sits `shift` pixels right of the
+    target's centre, and the words beside it are wrapped to at most
+    `text_width` so they end short of it. The head stays on the target.
+
+    Both come from one number so they cannot disagree. The shaft used to
+    be offset by a fixed third of the cell, which cleared a one-word label
+    and ran straight through a pointer wrapped to 'low, high,'.
+    """
+    half = target_width // 2
+    shift = max(6, half - 8)
+    text_width = max(24, 2 * (shift - 6))
+    return shift, text_width
+
+
+def _shares_with_arrow(element: LessonElement, attached: list[LessonElement]) -> bool:
+    """A label or pointer whose target also carries an arrow."""
+    return element.kind in ("label", "pointer") and any(
+        other.kind == "arrow" and other.target_id == element.target_id
+        for other in attached
+    )
+
+
+def _arrow_shares(element: LessonElement, attached: list[LessonElement]) -> bool:
+    """An arrow whose target also carries a label or pointer."""
+    return element.kind == "arrow" and any(
+        other.target_id == element.target_id
+        and other.kind in ("label", "pointer")
+        for other in attached
+    )
+
+
+def annotation_wrap_width(
+    element: LessonElement,
+    attached: list[LessonElement],
+    width: int,
+    target_width: int,
+) -> int:
+    """The width an annotation's words may use, leaving an arrow its channel."""
+    if _shares_with_arrow(element, attached):
+        _, text_width = arrow_channel(target_width)
+        # annotation_lines keeps 6 pixels of air; give it that back.
+        return min(width, text_width + 6)
+    return width
+
+
+def annotation_offsets(
+    attached: list[LessonElement],
+    heights: dict[str, int],
+    arrow_floor: int,
+) -> dict[str, int]:
+    """How far below its target's first row each annotation starts, in pixels.
+
+    The same order annotation_slots gives — labels and pointers first, in
+    the order the scene lists them, arrows below all of them — but stacked
+    by each one's real height instead of fixed rows, so a wrapped pointer
+    pushes the next one down by exactly the lines it took.
+    """
+    offsets: dict[str, int] = {}
+    stacked: dict[str, int] = {}
+    arrows: list[LessonElement] = []
+
+    for element in attached:
+        if not element.target_id:
+            continue
+        if element.kind == "arrow":
+            arrows.append(element)
+            continue
+        at = stacked.get(element.target_id, 0)
+        offsets[element.id] = at
+        stacked[element.target_id] = at + heights.get(element.id, 0)
+
+    for element in arrows:
+        at = max(arrow_floor, stacked.get(element.target_id, 0))
+        offsets[element.id] = at
+        stacked[element.target_id] = at + heights.get(element.id, 0)
+
+    return offsets
+
+
+def annotation_depth(
+    attached: list[LessonElement], config: VideoRenderConfig, measure=None
+) -> int:
+    """The tallest stack of annotations under any one target, at full size.
+
+    Measured with the narrowest width an annotation can get at full size
+    — one cell pitch — so the space reserved is never less than what the
+    placement pass will use.
+    """
+    heights = {
+        element.id: annotation_height(
+            len(annotation_lines(
+                element.value, _reserve_wrap(element, attached, config),
+                config, measure)),
+            config,
+        )
+        for element in attached
+        if element.target_id
+    }
+    offsets = annotation_offsets(attached, heights, config.attached_height)
+    return max(
+        (offsets[i] + heights[i] for i in offsets),
+        default=config.attached_height,
+    )
+
+
+def _reserve_width(config: VideoRenderConfig) -> int:
+    return config.cell_width + config.cell_gap
+
+
+def _reserve_wrap(
+    element: LessonElement, attached: list[LessonElement], config: VideoRenderConfig
+) -> int:
+    """The narrowest wrap width this annotation can get at full size."""
+    return annotation_wrap_width(
+        element, attached, _reserve_width(config), config.cell_width
+    )
+
+
 def annotation_rows(attached: list[LessonElement]) -> int:
     """The deepest stack of annotation rows under any one target."""
     slots = annotation_slots(attached)
@@ -966,6 +1153,10 @@ def interpolate_placed(
     else:
         target = end.target_box if progress >= 0.5 else start.target_box
 
+    # Scale and wrapped lines travel too. They used to be dropped here, so
+    # a shrunk row was drawn at full size for the length of every
+    # transition and snapped back when it ended, and prose lost the lines
+    # layout had measured for it.
     return PlacedElement(
         id=end.id,
         kind=end.kind,
@@ -973,6 +1164,8 @@ def interpolate_placed(
         state=end.state,
         box=lerp_box(start.box, end.box, progress),
         target_box=target,
+        scale=lerp(start.scale, end.scale, progress),
+        lines=end.lines if progress >= 0.5 else start.lines,
     )
 
 
@@ -1053,8 +1246,40 @@ def _band_height(
     )
 
 
+def resolve_attachments(elements) -> list[LessonElement]:
+    """Annotations attached through parent_id, read as attached.
+
+    A real Gemini lesson labelled two cells 'Index 0' and 'Index 6' by
+    giving each label `parent_id` = the cell and no `target_id`. The
+    contract uses parent_id for group membership, but a cell is not a
+    group, so the only reading that means anything is "this label is
+    about that cell". Laid out literally, both labels became unattached
+    full-width rows under the diagram, far from the cells they name.
+
+    Only for pointers, labels and arrows with no target of their own,
+    whose parent is a real content element in the same scene. Anything
+    already targeted, or parented by a group, is left exactly as it is.
+    """
+    by_id = {element.id: element for element in elements}
+    resolved = []
+    for element in elements:
+        parent = by_id.get(element.parent_id) if element.parent_id else None
+        if (
+            element.kind in ("pointer", "label", "arrow")
+            and not element.target_id
+            and parent is not None
+            and parent.kind not in ("group", "pointer", "label", "arrow")
+        ):
+            element = element.model_copy(
+                update={"target_id": parent.id, "parent_id": None}
+            )
+        resolved.append(element)
+    return resolved
+
+
 def layout_scene(
-    scene: LessonScene, config: VideoRenderConfig, measure=None
+    scene: LessonScene, config: VideoRenderConfig, measure=None,
+    anchor: int | None = None,
 ) -> SceneLayout:
     """Place every element in one scene.
 
@@ -1077,6 +1302,12 @@ def layout_scene(
     drawn in. Without one a deterministic estimate is used, which is
     enough for a bounds test and is never what a render uses.
 
+    `anchor`, when given, is where the first band should start instead of
+    the centred position — layout_lesson uses it to keep content that
+    persists between scenes at one height. It is honoured only as far as
+    the scene still fits: never above the stage, never so low that the
+    content would pass the caption rule.
+
     Raises UnsupportedElementKind for a kind this renderer cannot draw,
     before anything is encoded, so an unsupported lesson fails in
     milliseconds rather than after a minute of rendering.
@@ -1089,14 +1320,15 @@ def layout_scene(
                 f"supported kinds are {sorted(SUPPORTED_KINDS)}"
             )
 
+    elements_in_scene = resolve_attachments(scene.elements)
     by_kind = {
-        kind: [e for e in scene.elements if e.kind == kind]
+        kind: [e for e in elements_in_scene if e.kind == kind]
         for kind in _BAND_ORDER
     }
     attached = [
-        e for e in scene.elements if e.kind in ("pointer", "label", "arrow")
+        e for e in elements_in_scene if e.kind in ("pointer", "label", "arrow")
     ]
-    groups = [e for e in scene.elements if e.kind == "group"]
+    groups = [e for e in elements_in_scene if e.kind == "group"]
 
     # Pointers, labels and arrows hang below whatever they point at, so
     # the band holding that thing needs clear space under it. Reserved
@@ -1106,9 +1338,20 @@ def layout_scene(
     targeted = {e.target_id for e in attached if e.target_id}
     # As many rows as the most-annotated target needs: one for a lone
     # label, two for an arrow, more when several name the same thing.
-    slots = annotation_slots(attached)
-    depth = max(1, annotation_rows(attached))
-    reserve = config.attachment_gap + depth * config.attached_height
+    #
+    # Measured in pixels from the wrapped text, not counted in rows: a
+    # pointer whose name wraps to two lines needs a line more room, and
+    # before this that line was drawn over whatever came next.
+    reserve = config.attachment_gap + annotation_depth(attached, config, measure)
+    # How many lines each annotation was given room for. Placement never
+    # uses more, so what was reserved is always enough.
+    reserved_lines = {
+        element.id: len(annotation_lines(
+            element.value, _reserve_wrap(element, attached, config),
+            config, measure))
+        for element in attached
+        if element.target_id
+    }
     # Annotations shrink with the band they hang from, but reserving the
     # unscaled depth costs only a little slack and never too little.
 
@@ -1164,11 +1407,12 @@ def layout_scene(
 
     content_height = measured(squeeze)
 
-    cursor = _Cursor(
-        y=config.stage_top()
-        + group_headroom
-        + max(0, (available - content_height) // 2)
-    )
+    highest = config.stage_top() + group_headroom
+    lowest = highest + max(0, available - content_height)
+    start = highest + max(0, (available - content_height) // 2)
+    if anchor is not None:
+        start = max(highest, min(anchor, lowest))
+    cursor = _Cursor(y=start)
 
     placed: dict[str, PlacedElement] = {}
 
@@ -1247,6 +1491,38 @@ def layout_scene(
             )
 
     # Attached elements need their target's box, so they come second.
+    #
+    # Wrapped first, stacked second: each annotation's lines decide its
+    # height, and the heights decide where the next one under the same
+    # target starts.
+    wrapped_annotations: dict[str, tuple[str, ...]] = {}
+    heights: dict[str, int] = {}
+    for element in attached:
+        target = placed.get(element.target_id) if element.target_id else None
+        if target is None or target.kind == "stack":
+            continue
+        width = annotation_width(target.box, config, target.scale)
+        lines = annotation_lines(
+            element.value,
+            annotation_wrap_width(element, attached, width, target.box.width),
+            config, measure, target.scale,
+            max_lines=reserved_lines.get(element.id),
+        )
+        wrapped_annotations[element.id] = tuple(lines)
+        heights[element.id] = annotation_height(len(lines), config, target.scale)
+
+    # The floor for an arrow is one row: its shaft needs a row of clear
+    # space to run up through. Taken at the smallest scale present so a
+    # shrunk row's arrow is not pushed further down than it needs.
+    offsets = annotation_offsets(
+        attached, heights,
+        arrow_floor=min(
+            (round(config.attached_height * placed[e.target_id].scale)
+             for e in attached if e.target_id in placed),
+            default=config.attached_height,
+        ),
+    )
+
     for element in attached:
         target = placed.get(element.target_id) if element.target_id else None
 
@@ -1260,35 +1536,60 @@ def layout_scene(
         scale = target.scale
 
         # A pile has no free space beneath any of its items except the
-        # bottom one, so an annotation on a stack goes beside it.
+        # bottom one, so an annotation on a stack goes beside it — where
+        # there is room to the frame's edge, so it is given that room on
+        # one line rather than wrapped into its neighbour's row.
         if target.kind == "stack":
+            box = layout_beside(target.box, config, scale)
+            room = config.width - config.margin // 2 - box.x
+            box = Box(box.x, box.y, max(box.width, min(room, 320)), box.height)
             remember(
-                element, layout_beside(target.box, config, scale),
-                target.box, scale=scale,
+                element, box, target.box, scale=scale,
+                lines=tuple(annotation_lines(
+                    element.value, box.width, config, measure, scale, max_lines=1)),
             )
             continue
 
-        slot = slots.get(element.id, 0)
-        if element.kind == "label":
-            box = layout_label(target.box, config, scale, slot)
-        elif element.kind == "pointer":
-            box = layout_pointer(target.box, config, scale, slot)
-        else:  # arrow
-            shares = any(
-                other.target_id == element.target_id
-                and other.kind in ("label", "pointer")
-                for other in attached
-            )
-            box = layout_arrow(target.box, config, scale, slot, beside=shares)
-        remember(element, box, target.box, scale=scale)
+        lines = wrapped_annotations[element.id]
+        width = annotation_width(target.box, config, scale)
+        top = (
+            target.box.bottom
+            + round(config.attachment_gap * scale)
+            + offsets.get(element.id, 0)
+        )
+        shift = 0
+        if _arrow_shares(element, attached):
+            # When the target already carries a label or pointer, the
+            # shaft moves into the channel their wrapping left clear.
+            shift, _ = arrow_channel(target.box.width)
+        box = Box(
+            # Centred on the target exactly: x + width // 2 is the
+            # target's centre, whatever the parity of either width.
+            x=target.box.center_x + shift - width // 2,
+            y=top,
+            width=width,
+            height=heights[element.id],
+        )
+        remember(element, box, target.box, scale=scale, lines=lines)
 
     # Groups last: their bounds are whatever their children turned out to
     # occupy, which is only known once everything else is placed.
     for group in groups:
         children = [
             placed[element.id]
-            for element in scene.elements
+            for element in elements_in_scene
             if element.parent_id == group.id and element.id in placed
+        ]
+        # What points at a member belongs inside the frame with it. A
+        # group drawn around an array used to end 22 pixels under the
+        # cells — through the middle of the pointers hanging there.
+        members = {child.id for child in children}
+        children += [
+            placed[element.id]
+            for element in attached
+            if element.target_id in members
+            and element.id in placed
+            and element.id not in members
         ]
         box = (
             layout_group([child.box for child in children], config)
@@ -1307,11 +1608,51 @@ def layout_scene(
             for element in scene.elements
             if element.id in placed
         ),
+        top=start,
     )
 
 
 def layout_lesson(
     lesson: VisualLesson, config: VideoRenderConfig, measure=None
 ) -> tuple[SceneLayout, ...]:
-    """Lay out every scene, in order."""
-    return tuple(layout_scene(scene, config, measure) for scene in lesson.scenes)
+    """Lay out every scene, in order, keeping shared content still.
+
+    Each scene is centred on its own height, and that alone made content
+    jump: in a real binary-search lesson the array sat 53 pixels higher
+    in its last scene than in the three before it, only because that
+    scene's pointer name wrapped to a second line. The same row of cells,
+    shown four times, should not move unless the lesson moves it.
+
+    So consecutive scenes that share content — any element id other than
+    an annotation or a group — form a run, and every scene in a run
+    starts at the run's highest start. The tallest scene decides; the
+    shorter ones line up with it, and each still fits because it is
+    shorter. A scene that shares nothing with its neighbour starts a new
+    run and is centred on its own.
+    """
+    natural = [layout_scene(scene, config, measure) for scene in lesson.scenes]
+    if len(natural) < 2:
+        return tuple(natural)
+
+    def content_ids(scene: LessonScene) -> set[str]:
+        return {
+            e.id for e in scene.elements
+            if e.kind not in ("pointer", "label", "arrow", "group")
+        }
+
+    runs: list[list[int]] = [[0]]
+    for index in range(1, len(lesson.scenes)):
+        if content_ids(lesson.scenes[index]) & content_ids(lesson.scenes[index - 1]):
+            runs[-1].append(index)
+        else:
+            runs.append([index])
+
+    laid = list(natural)
+    for run in runs:
+        if len(run) < 2:
+            continue
+        top = min(natural[i].top for i in run)
+        for i in run:
+            if natural[i].top != top:
+                laid[i] = layout_scene(lesson.scenes[i], config, measure, anchor=top)
+    return tuple(laid)

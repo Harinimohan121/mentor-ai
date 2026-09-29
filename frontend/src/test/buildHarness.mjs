@@ -11,7 +11,7 @@
  * which is already ignored, so nothing generated here reaches the repo.
  */
 
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, rm, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -19,7 +19,12 @@ import { rolldown } from "rolldown";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = resolve(here, "..", "..");
-const out = resolve(root, "node_modules", ".tmp", "render-harness.mjs");
+// One file per process. `node --test` runs test files in parallel, each
+// in its own process, and with a shared name one process could import
+// the bundle while another was halfway through rewriting it.
+const out = resolve(
+  root, "node_modules", ".tmp", `render-harness-${process.pid}.mjs`,
+);
 
 let building;
 
@@ -36,7 +41,10 @@ export function harness() {
     const { output } = await bundle.generate({ format: "esm" });
     await mkdir(dirname(out), { recursive: true });
     await writeFile(out, output[0].code, "utf8");
-    return import(pathToFileURL(out).href);
+    const loaded = await import(pathToFileURL(out).href);
+    // Loaded into memory; the file has done its job.
+    await rm(out, { force: true });
+    return loaded;
   })();
 
   return building;
