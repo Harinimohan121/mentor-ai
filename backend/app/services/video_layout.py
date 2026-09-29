@@ -78,7 +78,24 @@ class VideoRenderConfig:
     max_scene_seconds: float = 10.0
     narration_chars_per_second: float = 15.0
     key_scene_bonus_seconds: float = 1.0
-    fade_seconds: float = 0.45
+    # Long enough for movement between scenes to be seen as movement.
+    # At 0.45s a cell sliding across a row was a blink; with easing, 0.8s
+    # reads as the cell going somewhere.
+    fade_seconds: float = 0.8
+
+    # --- motion within a scene (see video_motion) ---------------------------
+    # The first scene builds itself over this long, since it has no
+    # transition to arrive through.
+    reveal_seconds: float = 1.2
+    # How long the ring from a newly focused element takes to spread.
+    ping_seconds: float = 0.9
+    # One cycle of the focus glow, and how many frames each drawn step of
+    # it is held for. A slow glow drawn every other frame is visually
+    # smooth and halves what has to be rendered and kept in memory.
+    pulse_seconds: float = 1.6
+    pulse_step_frames: int = 2
+    # How far a pointer leans toward the element it points at.
+    nudge_pixels: int = 5
 
     # --- layout ---------------------------------------------------------
     margin: int = 72

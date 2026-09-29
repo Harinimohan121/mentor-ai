@@ -144,6 +144,18 @@ npm run dev
 
 Then open **http://localhost:5173**.
 
+The first screen is a landing page that explains Mentor before asking for
+anything: what it does, the stages a request passes through (ask → concept
+analysis → explanation & plan → visual lesson → assessment → adaptation), and a
+small binary-search lesson animated the way the rendered videos animate — the
+cell being discussed highlighted with a ring and a glow, ruled-out cells fading,
+`low` / `mid` / `high` gliding into place. Signed out, it leads to the signup or
+sign-in form; signed in, to the question box. The **MENTOR** wordmark in the
+header returns to it. The demo steps itself unless the visitor prefers reduced
+motion, in which case it waits and the step dots move it on by hand. Its steps
+live in `src/lib/landingDemo.ts`, and a test checks they are a correct binary
+search.
+
 The frontend expects the API at `http://127.0.0.1:8000`. To point it elsewhere,
 copy `frontend/.env.example` to `frontend/.env` and set `VITE_MENTOR_API_URL`.
 If you move the frontend off port 5173, add its origin to `CORS_ORIGINS` in
@@ -158,6 +170,7 @@ cd backend
 .venv/Scripts/python tests/test_assessment_and_explanation.py
 .venv/Scripts/python tests/test_visual_lesson.py
 .venv/Scripts/python tests/test_video_renderer.py
+.venv/Scripts/python tests/test_video_motion.py
 .venv/Scripts/python tests/test_lesson_video.py
 .venv/Scripts/python tests/test_narration.py
 .venv/Scripts/python tests/test_video_jobs.py
@@ -165,7 +178,8 @@ cd backend
 .venv/Scripts/python tests/test_evaluation.py
 ```
 
-674 tests, none of which call Gemini **and none of which touch a database**. The agents are stubbed, and
+698 tests across fifteen scripts (the list above is the core; `for f in
+tests/test_*.py` below runs them all), none of which call Gemini **and none of which touch a database**. The agents are stubbed, and
 `tests/no_gemini.py` replaces the one function every route to the API passes
 through, so a test that reaches for the live model fails with *Real Gemini
 calls are forbidden during tests* rather than spending quota.
@@ -191,7 +205,7 @@ or resets a schema.
 ```bash
 cd frontend
 npm run build      # type-checks and builds
-npm test           # 125 tests
+npm test           # 140 tests
 ```
 
 The frontend suite runs on Node's own test runner and adds no dependency.
@@ -740,3 +754,38 @@ measurement is passed in by the renderer, so geometry remains testable as
 arithmetic. `tests/test_video_completeness.py` checks, for arrays up to 40
 cells, stacks up to 24 and every other kind, that every box lands inside the
 frame.
+
+### Motion: the picture follows the explanation
+
+Before, each scene was drawn once and that one frame was held for the whole of
+its narration — five to ten seconds of a still picture while a voice explained
+it — and the only movement was a 0.45 s linear fade between scenes. It read as
+a slideshow.
+
+`app/services/video_motion.py` now decides what moves and when. Like layout, it
+is arithmetic only (no Pillow), and every effect is a pure function of the
+scene and a frame number, so a lesson still renders byte-identically every time.
+
+| moment | what happens |
+|---|---|
+| between scenes (0.8 s) | persisting elements move and recolour on an ease-in-out curve instead of at constant speed |
+| elements entering | they cascade in one after another rather than switching on together; the whole cascade is capped so a long row still finishes on time |
+| pointers and arrows entering | they wait until what they point at is mostly there, then a pointer rises into place and an arrow **draws itself** toward its target |
+| the first scene | builds itself on screen over 1.2 s instead of being there on frame one |
+| an element becomes the focus | an element newly `highlighted` or `active` sends out a ring (0.9 s) as its scene begins — the moment the narration starts talking about it. An element that stays in focus across scenes rings once, not every time |
+| while the scene is narrated | the focused element glows on a 1.6 s cycle, and every pointer or arrow aimed at it leans toward it in time with the glow |
+| a scene with nothing in focus | holds still: motion is for directing attention, not decoration |
+
+What still holds: a finished transition is byte-identical to the settled frame,
+the first frame of a hold equals the settled frame, `frame_count` is unchanged
+(the narration track is timed against it), and the renderer stays
+learner-agnostic. The VisualLesson contract did not change — the motion reads
+the `state`, `target_id` and kind the agents already write.
+
+Cost: an animated hold would be about 300 frames drawn from scratch, so frames
+that are the same picture share a key (`hold_phase`) and the repeating glow is
+drawn once per scene (24 steps) and reused. A 24-second narrated fixture lesson
+covering all nine element kinds renders to a finished MP4 in about 18 s.
+`tests/test_video_motion.py` (24 tests) covers the cascade order, the arrow
+draw-in, the ring only on a newly focused element, the glow's period and reuse,
+still scenes staying still, determinism and the frame count.

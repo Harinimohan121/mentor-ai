@@ -18,8 +18,14 @@ import type { SignUpOutcome } from "../lib/session";
 
 type Mode = "sign-in" | "sign-up";
 
-export function AuthScreen() {
-  const [mode, setMode] = useState<Mode>("sign-in");
+export type AuthMode = Mode;
+
+/**
+ * `initialMode` is which form the visitor asked for on the landing page:
+ * "Create an account" opens signup, "Sign in" opens sign-in.
+ */
+export function AuthScreen({ initialMode = "sign-in" }: { initialMode?: Mode } = {}) {
+  const [mode, setMode] = useState<Mode>(initialMode);
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);

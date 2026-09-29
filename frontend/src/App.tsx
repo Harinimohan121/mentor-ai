@@ -15,8 +15,10 @@ import { AdaptationView } from "./components/AdaptationView";
 import { AssessmentResultView } from "./components/AssessmentResultView";
 import { AssessmentView } from "./components/AssessmentView";
 import { AuthScreen, AuthUnconfigured } from "./components/AuthScreen";
+import type { AuthMode } from "./components/AuthScreen";
 import { ConceptExplanationView } from "./components/ConceptExplanationView";
 import { DemoDetails } from "./components/DemoDetails";
+import { Landing } from "./components/Landing";
 import { LearningInput } from "./components/LearningInput";
 import { LearningJourney } from "./components/LearningJourney";
 import { LearningLoading } from "./components/LearningLoading";
@@ -62,7 +64,7 @@ import {
  * have been ticked, and how a failed request should be offered back.
  *
  * The flow:
- *   sign in -> input -> loading -> understand -> learn (text | visual)
+ *   landing -> sign in -> input -> loading -> understand -> learn (text | visual)
  *   -> submit -> review -> adaptation -> next lesson (generated,
  *   not_required or unavailable)
  *
@@ -89,6 +91,12 @@ export default function App() {
   // perfectly well signed in.
   const [session, setSession] = useState<Session | null>(null);
   const [checked, setChecked] = useState(false);
+
+  // The landing page comes first on every visit, signed in or not. It
+  // is a screen, not a phase of a lesson: leaving it changes nothing
+  // else, and the wordmark brings it back.
+  const [landing, setLanding] = useState(true);
+  const [authMode, setAuthMode] = useState<AuthMode>("sign-in");
 
   const [phase, setPhase] = useState<Phase>("input");
   const [hasLearnedBefore, setHasLearnedBefore] = useState(false);
@@ -260,6 +268,18 @@ export default function App() {
     window.scrollTo({ top: 0 });
   }
 
+  /** To the landing page, leaving any lesson exactly as Home does. */
+  function handleAbout() {
+    handleHome();
+    setLanding(true);
+  }
+
+  function openAuth(mode: AuthMode) {
+    setAuthMode(mode);
+    setLanding(false);
+    window.scrollTo({ top: 0 });
+  }
+
   function handleLearnSomethingElse() {
     setPhase("input");
     clearSession();
@@ -281,6 +301,7 @@ export default function App() {
     setRequest("");
     setStartError(null);
     setHasLearnedBefore(false);
+    setLanding(true);
     await signOut();
   }
 
@@ -306,11 +327,30 @@ export default function App() {
   // Nothing below this gate renders without a session, which is the
   // point: the learning interface is not reachable by a browser that has
   // not authenticated, and the API behind it would refuse anyway.
+  if (auth === "signed-out" && landing) {
+    return (
+      <AppShell account={null} wide>
+        <Landing
+          signedIn={false}
+          onStart={() => openAuth("sign-up")}
+          onSignIn={() => openAuth("sign-in")}
+        />
+      </AppShell>
+    );
+  }
+
   if (auth !== "signed-in") {
     return (
-      <AppShell account={null}>
+      <AppShell
+        account={null}
+        onBrand={auth === "signed-out" ? () => setLanding(true) : undefined}
+      >
         {auth === "unconfigured" && <AuthUnconfigured />}
-        {auth === "signed-out" && <AuthScreen />}
+        {auth === "signed-out" && (
+          // Keyed so choosing the other form on the landing page opens
+          // that form, not whichever one was last on screen.
+          <AuthScreen key={authMode} initialMode={authMode} />
+        )}
         {auth === "checking" && (
           <div className="auth appear" role="status" aria-live="polite">
             <p className="hint">Checking your session…</p>
@@ -320,11 +360,20 @@ export default function App() {
     );
   }
 
+  if (landing && phase === "input") {
+    return (
+      <AppShell account={displayName(session)} onSignOut={handleSignOut} wide>
+        <Landing signedIn onStart={() => setLanding(false)} />
+      </AppShell>
+    );
+  }
+
   return (
     <AppShell
       account={displayName(session)}
       onSignOut={handleSignOut}
       onHome={showsHome(phase) ? handleHome : undefined}
+      onBrand={handleAbout}
     >
       {phase === "loading" && <LearningLoading onCancel={handleHome} />}
 

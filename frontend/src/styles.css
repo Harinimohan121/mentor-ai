@@ -2041,6 +2041,531 @@ section + section {
   background: var(--surface-2);
 }
 
+/* ---------- landing ---------- */
+
+.main-wide {
+  max-width: 1140px;
+}
+
+.brand-btn {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 0;
+  border: 0;
+  background: none;
+  cursor: pointer;
+  min-width: 0;
+}
+
+.brand-btn:hover .brand-mark {
+  color: var(--accent-hover);
+}
+
+.landing {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 88px;
+}
+
+.landing-hero {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.08fr);
+  gap: 48px;
+  align-items: center;
+  margin-top: 3vh;
+}
+
+.landing-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.eyebrow-accent {
+  color: var(--accent);
+  margin: 0;
+}
+
+.landing-title {
+  font-size: clamp(1.9rem, 3.4vw, 2.7rem);
+  font-weight: 680;
+  letter-spacing: -0.02em;
+  line-height: 1.15;
+}
+
+/* The one word the page is about, highlighted the way a lesson
+   highlights the element being explained: a marker sweeping in. */
+.landing-mark {
+  position: relative;
+  white-space: nowrap;
+  color: var(--text);
+  background: linear-gradient(transparent 58%, color-mix(in srgb, var(--accent) 45%, transparent) 58%)
+    no-repeat 0 0 / 0% 100%;
+  animation: mark-sweep 0.9s 0.5s cubic-bezier(0.65, 0, 0.35, 1) forwards;
+}
+
+@keyframes mark-sweep {
+  to {
+    background-size: 100% 100%;
+  }
+}
+
+.landing-lede {
+  margin: 0;
+  font-size: 1.05rem;
+  color: var(--text-muted);
+  max-width: 34em;
+}
+
+.landing-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-top: 6px;
+}
+
+.btn-large {
+  padding: 12px 22px;
+  font-size: 0.98rem;
+}
+
+.landing-h2 {
+  font-size: clamp(1.35rem, 2.3vw, 1.7rem);
+  font-weight: 650;
+  letter-spacing: -0.01em;
+  margin-bottom: 28px;
+}
+
+/* ----- the demo lesson: drawn like the rendered videos, on white ----- */
+
+.demo {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.demo-screen {
+  --d-ink: #1e2430;
+  --d-faint: #646e7e;
+  --d-border: #bac2cf;
+  --d-accent: #3a48cc;
+  --d-ok: #147a55;
+
+  background: #ffffff;
+  color: var(--d-ink);
+  border-radius: 12px;
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 24px 60px -20px rgba(0, 0, 0, 0.7),
+    0 0 0 1px rgba(109, 124, 247, 0.08);
+  padding: 18px 20px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  aspect-ratio: 16 / 9;
+  overflow: hidden;
+}
+
+.demo-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  font-size: 0.8rem;
+  border-bottom: 1px solid #e3e7ee;
+  padding-bottom: 8px;
+}
+
+.demo-title {
+  font-weight: 650;
+}
+
+.demo-target {
+  font-family: var(--mono);
+  color: var(--d-accent);
+  font-weight: 600;
+}
+
+.demo-stage {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 6px;
+}
+
+.demo-row {
+  display: grid;
+  grid-template-columns: repeat(10, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.demo-cell {
+  position: relative;
+  display: grid;
+  place-items: center;
+  aspect-ratio: 1;
+  border: 2px solid var(--d-border);
+  border-radius: 7px;
+  background: #f5f7fa;
+  font-family: var(--mono);
+  font-weight: 650;
+  font-size: clamp(0.7rem, 1.3vw, 0.95rem);
+  transition: opacity 0.6s ease, transform 0.5s cubic-bezier(0.65, 0, 0.35, 1),
+    border-color 0.5s ease, background 0.5s ease, color 0.5s ease;
+}
+
+.demo-cell[data-state="muted"] {
+  opacity: 0.3;
+}
+
+.demo-cell[data-state="highlighted"],
+.demo-cell[data-state="active"] {
+  transform: translateY(-4px);
+  animation: cell-glow 1.6s ease-in-out infinite;
+}
+
+.demo-cell[data-state="highlighted"] {
+  --glow: var(--d-accent);
+  border-color: var(--d-accent);
+  background: #e8eafc;
+  color: var(--d-accent);
+}
+
+.demo-cell[data-state="active"] {
+  --glow: var(--d-ok);
+  border-color: var(--d-ok);
+  background: #e3f4ec;
+  color: var(--d-ok);
+}
+
+@keyframes cell-glow {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--glow) 0%, transparent);
+  }
+  50% {
+    box-shadow: 0 0 0 5px color-mix(in srgb, var(--glow) 22%, transparent);
+  }
+}
+
+/* The ring a newly focused element sends out, as in the videos. */
+.demo-ring {
+  position: absolute;
+  inset: -3px;
+  border-radius: 9px;
+  border: 3px solid var(--glow);
+  pointer-events: none;
+  animation: ring-out 0.9s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+@keyframes ring-out {
+  from {
+    opacity: 0.7;
+    transform: scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: scale(1.7);
+  }
+}
+
+.demo-lane {
+  position: relative;
+  height: 30px;
+}
+
+.demo-pointer {
+  position: absolute;
+  top: 0;
+  left: calc((var(--at) + 0.5) * 10%);
+  transform: translateX(-50%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  line-height: 1.05;
+  font-family: var(--mono);
+  font-size: 0.72rem;
+  font-weight: 650;
+  color: var(--d-faint);
+  transition: left 0.7s cubic-bezier(0.65, 0, 0.35, 1), opacity 0.4s ease;
+}
+
+.demo-pointer[data-hidden="true"] {
+  opacity: 0;
+}
+
+.demo-pointer-mid {
+  color: var(--d-accent);
+}
+
+.demo-lane-above .demo-pointer {
+  top: auto;
+  bottom: 0;
+}
+
+.demo-tick {
+  font-size: 0.6rem;
+}
+
+.demo-caption {
+  min-height: 2.8em;
+  font-size: 0.86rem;
+  text-align: center;
+  color: var(--d-ink);
+  border-top: 1px solid #e3e7ee;
+  padding-top: 8px;
+}
+
+.demo-caption-text {
+  display: inline-block;
+  animation: appear 0.4s ease both;
+}
+
+.demo-steps {
+  display: flex;
+  justify-content: center;
+  gap: 8px;
+}
+
+.demo-dot {
+  width: 9px;
+  height: 9px;
+  padding: 0;
+  border-radius: 50%;
+  border: 0;
+  background: var(--border-strong);
+  cursor: pointer;
+  transition: background 0.2s ease, transform 0.2s ease;
+}
+
+.demo-dot[aria-current="step"] {
+  background: var(--accent);
+  transform: scale(1.3);
+}
+
+/* ----- how Mentor teaches ----- */
+
+.pipeline {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 26px;
+}
+
+.pipeline-step {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 16px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  /* A highlight walks along the steps in order, one after another, the
+     way a request travels through them. */
+  animation: step-focus 9s ease-in-out infinite;
+  animation-delay: calc(var(--i) * 1.5s);
+}
+
+@keyframes step-focus {
+  0%,
+  22%,
+  100% {
+    border-color: var(--border);
+    box-shadow: none;
+  }
+  6%,
+  14% {
+    border-color: var(--accent-edge);
+    box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 16%, transparent);
+  }
+}
+
+.pipeline-num {
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  background: var(--accent-dim);
+  color: var(--accent);
+  font-size: 0.78rem;
+  font-weight: 700;
+}
+
+.pipeline-title {
+  font-weight: 620;
+  font-size: 0.92rem;
+}
+
+.pipeline-body {
+  font-size: 0.8rem;
+  color: var(--text-muted);
+  line-height: 1.5;
+}
+
+.pipeline-arrow {
+  position: absolute;
+  top: 28px;
+  right: -22px;
+  width: 18px;
+  height: 2px;
+  background: var(--accent-edge);
+}
+
+.pipeline-arrow::after {
+  content: "";
+  position: absolute;
+  right: -1px;
+  top: -4px;
+  border-left: 7px solid var(--accent-edge);
+  border-top: 5px solid transparent;
+  border-bottom: 5px solid transparent;
+}
+
+.pipeline-loop {
+  margin: 18px 0 0;
+  font-size: 0.86rem;
+  color: var(--text-muted);
+}
+
+.pipeline-loop span {
+  color: var(--accent);
+  margin-right: 4px;
+}
+
+/* ----- features ----- */
+
+.feature-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  gap: 16px;
+}
+
+.feature {
+  padding: 20px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  transition: border-color 0.2s ease, transform 0.2s ease;
+}
+
+.feature:hover {
+  border-color: var(--accent-edge);
+  transform: translateY(-2px);
+}
+
+.feature-mark {
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border-radius: var(--radius);
+  background: var(--accent-dim);
+  color: var(--accent);
+  font-size: 1rem;
+}
+
+.feature h3 {
+  font-size: 0.98rem;
+}
+
+.feature p {
+  margin: 0;
+  font-size: 0.86rem;
+  color: var(--text-muted);
+}
+
+.landing-cta {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 4px;
+  padding: 40px 24px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: radial-gradient(ellipse at top, var(--accent-dim), var(--surface) 70%);
+}
+
+.landing-cta .btn-primary {
+  align-self: center;
+}
+
+@media (max-width: 960px) {
+  .landing-hero {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 36px;
+  }
+  .pipeline {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 22px;
+  }
+  .pipeline-arrow {
+    top: auto;
+    right: auto;
+    bottom: -18px;
+    left: 26px;
+    width: 2px;
+    height: 12px;
+  }
+  .pipeline-arrow::after {
+    right: -4px;
+    top: auto;
+    bottom: -5px;
+    border-left: 5px solid transparent;
+    border-right: 5px solid transparent;
+    border-top: 7px solid var(--accent-edge);
+    border-bottom: 0;
+  }
+}
+
+@media (max-width: 640px) {
+  .landing {
+    gap: 64px;
+  }
+  .landing-title {
+    font-size: 1.7rem;
+  }
+  .demo-screen {
+    aspect-ratio: auto;
+    padding: 14px 12px;
+  }
+  .demo-row {
+    gap: 3px;
+  }
+  .demo-cell {
+    border-width: 1.5px;
+    border-radius: 5px;
+  }
+  .demo-pointer {
+    font-size: 0.62rem;
+  }
+}
+
+/* Under reduced motion the demo still shows its states — they are the
+   point — but nothing loops, rings or sweeps. */
+@media (prefers-reduced-motion: reduce) {
+  .landing-mark {
+    animation: none;
+    background-size: 100% 100%;
+  }
+  .demo-ring {
+    display: none;
+  }
+  .demo-cell,
+  .pipeline-step {
+    animation: none !important;
+  }
+}
+
 /* ---------- responsive ---------- */
 
 @media (max-width: 640px) {

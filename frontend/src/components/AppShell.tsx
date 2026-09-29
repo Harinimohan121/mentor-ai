@@ -20,10 +20,24 @@ interface Props {
    * from, so the control is absent rather than inert.
    */
   onHome?: () => void;
+  /**
+   * Back to the landing page. When given, the wordmark is a button;
+   * otherwise it is just a name.
+   */
+  onBrand?: () => void;
+  /** A wider page, for the landing page's side-by-side layout. */
+  wide?: boolean;
   children: ReactNode;
 }
 
-export function AppShell({ account, onSignOut, onHome, children }: Props) {
+export function AppShell({
+  account,
+  onSignOut,
+  onHome,
+  onBrand,
+  wide = false,
+  children,
+}: Props) {
   return (
     <div className="shell">
       <header className="topbar">
@@ -41,8 +55,22 @@ export function AppShell({ account, onSignOut, onHome, children }: Props) {
               <span aria-hidden="true">←</span> Home
             </button>
           )}
-          <span className="brand-mark">MENTOR</span>
-          <span className="brand-sub">Adaptive Visual Learning</span>
+          {onBrand ? (
+            <button
+              type="button"
+              className="brand-btn"
+              onClick={onBrand}
+              aria-label="Mentor — about Mentor"
+            >
+              <span className="brand-mark">MENTOR</span>
+              <span className="brand-sub">Adaptive Visual Learning</span>
+            </button>
+          ) : (
+            <>
+              <span className="brand-mark">MENTOR</span>
+              <span className="brand-sub">Adaptive Visual Learning</span>
+            </>
+          )}
         </div>
         {account && (
           <div className="learner-tag">
@@ -55,7 +83,7 @@ export function AppShell({ account, onSignOut, onHome, children }: Props) {
           </div>
         )}
       </header>
-      <main className="main">{children}</main>
+      <main className={wide ? "main main-wide" : "main"}>{children}</main>
     </div>
   );
 }

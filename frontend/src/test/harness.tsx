@@ -29,6 +29,7 @@ import {
   ConfirmEmailNotice,
 } from "../components/AuthScreen";
 import { ConceptExplanationView } from "../components/ConceptExplanationView";
+import { Landing } from "../components/Landing";
 import { LearningJourney } from "../components/LearningJourney";
 import { LearningLoading } from "../components/LearningLoading";
 import { LearningPlanView } from "../components/LearningPlanView";
@@ -172,5 +173,31 @@ export function renderStartError(
       onRetry={withRetry ? () => {} : undefined}
       retryLabel="Try that request again"
     />,
+  );
+}
+
+export function renderLanding(signedIn: boolean): string {
+  return html(
+    <Landing
+      signedIn={signedIn}
+      onStart={() => {}}
+      onSignIn={signedIn ? undefined : () => {}}
+    />,
+  );
+}
+
+export function renderAuthScreenAs(mode: "sign-in" | "sign-up"): string {
+  return html(<AuthScreen initialMode={mode} />);
+}
+
+export function renderShellWithBrand(withBrand: boolean, wide: boolean): string {
+  return html(
+    <AppShell
+      account={null}
+      onBrand={withBrand ? () => {} : undefined}
+      wide={wide}
+    >
+      <p>content</p>
+    </AppShell>,
   );
 }

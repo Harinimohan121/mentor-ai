@@ -27,6 +27,8 @@ from typing import Callable
 from PIL import Image, ImageDraw, ImageFont
 
 from app.models.learning import VisualLesson, validate_visual_lesson
+from app.services import video_motion
+from app.services.video_motion import NO_EFFECT, Effect, ease, ease_out
 from app.services.video_layout import (
     Box,
     DRAW_ORDER,
@@ -711,11 +713,100 @@ def _in_draw_order(
     )
 
 
+def _with_motion(element: PlacedElement, effect: Effect) -> PlacedElement:
+    """The element moved and trimmed as its effect says, ready to draw.
+
+    Expressed as a change to geometry rather than a new drawer argument,
+    so none of the nine drawers had to learn about animation. A pointer
+    rising into place is its box and its target reference shifted
+    together; an arrow part-drawn is an arrow whose target, for this
+    frame, is only part of the way up its shaft.
+    """
+    if effect is NO_EFFECT:
+        return element
+
+    changed = element
+    if effect.offset_y:
+        shift = effect.offset_y
+        changed = replace(
+            changed,
+            box=Box(changed.box.x, changed.box.y + shift,
+                    changed.box.width, changed.box.height),
+            target_box=(
+                Box(changed.target_box.x, changed.target_box.y + shift,
+                    changed.target_box.width, changed.target_box.height)
+                if changed.target_box is not None else None
+            ),
+        )
+
+    if changed.kind == "arrow" and effect.draw < 1.0 and changed.target_box is not None:
+        target = changed.target_box
+        reach = round(lerp(changed.box.y, target.bottom, effect.draw))
+        changed = replace(
+            changed,
+            target_box=Box(target.x, reach - target.height, target.width, target.height),
+        )
+    return changed
+
+
+def _draw_attention(
+    canvas: Image.Image,
+    elements: list[PlacedElement],
+    effects: dict[str, Effect],
+) -> None:
+    """The glow and the ring, drawn beneath the elements.
+
+    Beneath, not on top: the ring spreads outward past neighbouring
+    cells, and drawn over them it would overwrite their pixels with
+    semi-transparent ones — holes in the cells next door. Underneath,
+    the neighbours simply cover it and the ring shows in the gaps, which
+    is where a spreading ring should be seen anyway.
+    """
+    live = [
+        (element, effects[element.id]) for element in elements
+        if element.id in effects
+        and (effects[element.id].halo > 0 or effects[element.id].ping is not None)
+    ]
+    if not live:
+        return
+
+    layer = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(layer)
+    for element, effect in live:
+        style = STATE_STYLES[element.state]
+        colour = OK if element.state == "active" else ACCENT
+        box = Box(element.box.x, element.box.y + style.lift,
+                  element.box.width, element.box.height)
+        round_shape = element.kind == "node"
+
+        if effect.halo > 0:
+            spread = 3 + round(6 * effect.halo)
+            _outline(draw, box, spread, round_shape,
+                     _rgba(colour, 0.16 + 0.34 * effect.halo),
+                     2 + round(3 * effect.halo))
+
+        if effect.ping is not None:
+            spread = 4 + round(34 * ease_out(effect.ping))
+            _outline(draw, box, spread, round_shape,
+                     _rgba(colour, 0.65 * (1.0 - effect.ping)), 3)
+
+    canvas.alpha_composite(layer)
+
+
+def _outline(draw, box: Box, spread: int, round_shape: bool, colour, width: int):
+    rect = [box.x - spread, box.y - spread, box.right + spread, box.bottom + spread]
+    if round_shape:
+        draw.ellipse(rect, outline=colour, width=width)
+    else:
+        draw.rounded_rectangle(rect, radius=10 + spread // 2, outline=colour, width=width)
+
+
 def _compose_frame(
     title: str,
     config: VideoRenderConfig,
     groups: list[tuple[list[tuple[PlacedElement, StateStyle | None]], float]],
     captions: list[tuple[str, str, float]],
+    effects: dict[str, Effect] | None = None,
 ) -> Image.Image:
     """One frame: chrome, then each element group at its own opacity.
 
@@ -725,10 +816,19 @@ def _compose_frame(
     shapes from compounding each other's alpha.
 
     Each element may carry an explicit style, which is how a persisting
-    element is drawn part way between two states.
+    element is drawn part way between two states — and an Effect, which
+    is how it cascades in, leans toward its target or glows. With no
+    effects this draws exactly what it always drew.
     """
+    effects = effects or {}
     canvas = Image.new("RGBA", (config.width, config.height), (*BACKGROUND, 255))
     _draw_chrome(canvas, title, config)
+
+    _draw_attention(
+        canvas,
+        [element for elements, _ in groups for element, _ in elements],
+        effects,
+    )
 
     for elements, opacity in groups:
         if opacity <= 0 or not elements:
@@ -736,7 +836,11 @@ def _compose_frame(
         layer = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
         draw = ImageDraw.Draw(layer)
         for element, style in _in_draw_order(elements):
-            _draw_element(draw, element, config, opacity, style)
+            effect = effects.get(element.id, NO_EFFECT)
+            alpha = opacity * effect.alpha
+            if alpha <= 0:
+                continue
+            _draw_element(draw, _with_motion(element, effect), config, alpha, style)
         canvas.alpha_composite(layer)
 
     for caption, emphasis, opacity in captions:
@@ -756,6 +860,31 @@ def render_scene_frame(
         config,
         groups=[([(element, None) for element in layout.elements], 1.0)],
         captions=[(layout.caption, layout.emphasis, 1.0)],
+    )
+
+
+def render_hold_frame(
+    lesson_title: str,
+    layout: SceneLayout,
+    previous: SceneLayout | None,
+    frame: int,
+    first: bool,
+    config: VideoRenderConfig,
+) -> Image.Image:
+    """One frame of a scene while its narration plays.
+
+    Not a still any more. The focused element glows, a newly focused one
+    sends out a ring as its scene begins, pointers aimed at it lean in,
+    and the opening scene builds itself on screen. When a scene has none
+    of those — nothing highlighted, nothing new — this is exactly the
+    settled frame.
+    """
+    return _compose_frame(
+        lesson_title,
+        config,
+        groups=[([(element, None) for element in layout.elements], 1.0)],
+        captions=[(layout.caption, layout.emphasis, 1.0)],
+        effects=video_motion.hold_effects(layout, previous, frame, first, config),
     )
 
 
@@ -787,6 +916,10 @@ def render_transition_frame(
     the same object, so it is animated as one.
     """
     progress = max(0.0, min(1.0, progress))
+    # Movement and colour ease in and out. A cell travelling at constant
+    # speed and stopping dead reads as mechanical; one that accelerates
+    # away and settles in reads as going somewhere on purpose.
+    eased = ease(progress)
     before, after = previous.by_id(), current.by_id()
 
     leaving = [(before[i], None) for i in diff.leaving if i in before]
@@ -798,20 +931,27 @@ def render_transition_frame(
         if start is None or end is None:  # pragma: no cover - diff guarantees
             continue
         moving.append((
-            interpolate_placed(start, end, progress),
+            interpolate_placed(start, end, eased),
             interpolate_style(
-                STATE_STYLES[start.state], STATE_STYLES[end.state], progress
+                STATE_STYLES[start.state], STATE_STYLES[end.state], eased
             ),
         ))
+
+    # New elements arrive in turn rather than together, and a pointer or
+    # arrow arrives by moving into place, not just by fading up.
+    arrivals = video_motion.entrance(
+        current, [element.id for element, _ in entering], progress
+    )
 
     return _compose_frame(
         lesson_title,
         config,
         groups=[
-            (leaving, 1.0 - progress),
+            (leaving, 1.0 - eased),
             (moving, 1.0),
-            (entering, progress),
+            (entering, 1.0),
         ],
+        effects=arrivals,
         # Captions hand over rather than cross-fade. Both are centred
         # prose, so blending them superimposes two sentences into an
         # unreadable smear at the midpoint; going out over the first half
@@ -871,11 +1011,42 @@ def _generate_frames(
                     (step + 1) / fade_frames, config,
                 )
 
-        settled = render_scene_frame(title, layout, config)
-        for _ in range(config.frames_for(timing.hold_seconds)):
-            yield settled
-
+        yield from _hold_frames(title, layout, previous, config,
+                                config.frames_for(timing.hold_seconds))
         previous = layout
+
+
+def _hold_frames(title, layout, previous, config, count):
+    """Every frame of one scene's hold, drawing each distinct picture once.
+
+    A hold is mostly a repeating glow, so frames that hold_phase says are
+    the same picture are drawn once and handed out again. That keeps an
+    animated ten-second hold close to the cost of the still frame it
+    replaced, rather than three hundred frames drawn from scratch. The
+    cache lives for one scene and is dropped when the scene ends.
+    """
+    first = previous is None
+    settled = None
+    cycle: dict[int, Image.Image] = {}
+
+    for frame in range(count):
+        phase = video_motion.hold_phase(layout, previous, frame, first, config)
+
+        if phase[0] == "static":
+            if settled is None:
+                settled = render_scene_frame(title, layout, config)
+            yield settled
+        elif phase[0] == "cycle":
+            step = phase[1]
+            if step not in cycle:
+                # Kept as RGB: a quarter smaller than RGBA, and the
+                # encoder converts to RGB anyway.
+                cycle[step] = render_hold_frame(
+                    title, layout, previous, frame, first, config
+                ).convert("RGB")
+            yield cycle[step]
+        else:
+            yield render_hold_frame(title, layout, previous, frame, first, config)
 
 
 def frame_count(
