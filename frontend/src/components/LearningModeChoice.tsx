@@ -27,9 +27,20 @@ function suggestedMode(plan: LearningPlan): LearningMode {
 interface Props {
   plan: LearningPlan;
   onChoose: (mode: LearningMode) => void;
+  /** The view the learner came Back from, if they did. */
+  lastMode?: LearningMode | null;
+  /** Answers already ticked, and how many questions there are. */
+  answered?: number;
+  total?: number;
 }
 
-export function LearningModeChoice({ plan, onChoose }: Props) {
+export function LearningModeChoice({
+  plan,
+  onChoose,
+  lastMode = null,
+  answered = 0,
+  total = 0,
+}: Props) {
   const suggested = suggestedMode(plan);
 
   return (
@@ -42,6 +53,7 @@ export function LearningModeChoice({ plan, onChoose }: Props) {
           blurb="Read it through: what it is, the key idea, how it works, and a worked example."
           meta="A few minutes of reading"
           recommended={suggested === "text"}
+          last={lastMode === "text"}
           onChoose={onChoose}
         />
         <ModeCard
@@ -50,12 +62,16 @@ export function LearningModeChoice({ plan, onChoose }: Props) {
           blurb="Watch it happen: an animated walkthrough, one step at a time, with controls."
           meta="Plays automatically — you can pause"
           recommended={suggested === "visual"}
+          last={lastMode === "visual"}
           onChoose={onChoose}
         />
       </div>
       <p className="hint modes-hint">
-        Either way you'll answer the same questions afterwards. You can
-        switch while you're learning.
+        {answered > 0
+          ? `Your ${answered} of ${total} answer${answered === 1 ? "" : "s"} so far ${
+              answered === 1 ? "is" : "are"
+            } kept — pick either view to carry on.`
+          : "Either way you'll answer the same questions afterwards. You can switch while you're learning."}
       </p>
     </section>
   );
@@ -67,6 +83,8 @@ interface CardProps {
   blurb: string;
   meta: string;
   recommended: boolean;
+  /** The view the learner was last in; offered as where to carry on. */
+  last?: boolean;
   onChoose: (mode: LearningMode) => void;
 }
 
@@ -76,6 +94,7 @@ function ModeCard({
   blurb,
   meta,
   recommended,
+  last = false,
   onChoose,
 }: CardProps) {
   return (
@@ -91,7 +110,11 @@ function ModeCard({
       <span className="mode-body">
         <span className="mode-title">
           {title}
-          {recommended && <span className="mode-flag">Suggested</span>}
+          {last ? (
+            <span className="mode-flag mode-flag-last">Where you were</span>
+          ) : (
+            recommended && <span className="mode-flag">Suggested</span>
+          )}
         </span>
         <span className="mode-blurb">{blurb}</span>
         <span className="mode-meta">{meta}</span>

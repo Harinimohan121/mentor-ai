@@ -67,7 +67,21 @@ export function loadingNote(elapsedSeconds: number): string {
     return "This usually takes under a minute.";
   }
   return (
-    "This is taking longer than usual — Mentor's AI service is responding " +
+    "Still working — this is taking longer than usual because Mentor's AI " +
+    "service is responding " +
     "slowly. You can keep waiting, or go back and try again later."
   );
+}
+
+/**
+ * Where a video should resume when the learner comes back to it.
+ *
+ * Back unmounts the player, so returning would otherwise restart the
+ * lesson. Resume from the saved position — unless it was within a
+ * second of the end, when watching again should start from the top.
+ */
+export function resumePoint(saved: number, duration: number): number {
+  if (!Number.isFinite(saved) || saved <= 0) return 0;
+  if (Number.isFinite(duration) && saved >= duration - 1) return 0;
+  return saved;
 }

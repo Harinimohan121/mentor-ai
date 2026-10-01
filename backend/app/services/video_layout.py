@@ -122,11 +122,16 @@ class VideoRenderConfig:
     # Phase 2B primitives.
     node_diameter: int = 76
     node_gap: int = 46
+    # A node grows to hold its value, up to here, as a cell does. '99999'
+    # was cut to '999…' inside a fixed 76-pixel circle.
+    max_node_diameter: int = 124
 
     # Wide enough for a call frame like 'search(lo=3, hi=7)'. There is
     # plenty of unused width beside a centred pile, and a value cut to
     # 'search(lo=9, h…' says less than it could.
     stack_item_width: int = 300
+    # And grows for a long frame, up to here, rather than eliding it.
+    max_stack_item_width: int = 560
     stack_item_height: int = 44
     stack_item_gap: int = 6
 
@@ -142,6 +147,11 @@ class VideoRenderConfig:
     group_label_height: int = 26
 
     band_gap: int = 30
+    # Clear space kept inside the stage at its top and bottom, so a full
+    # scene does not sit flush against the title or the caption rule.
+    stage_padding: int = 12
+    # The widest an annotation's box may grow into free space beside it.
+    max_annotation_width: int = 260
 
     # --- fitting ---------------------------------------------------------
     #
@@ -260,6 +270,10 @@ class PlacedElement:
     target_box: Box | None = None
     scale: float = 1.0
     lines: tuple[str, ...] = ()
+    # For an arrow: the x its head lands on, when that is not the shaft's
+    # own x. Set when the words beside the shaft's start are too wide to
+    # leave a straight channel, so the shaft angles in to the target.
+    anchor_x: int | None = None
 
 
 @dataclass(frozen=True)
@@ -765,6 +779,78 @@ def annotation_wrap_width(
     return width
 
 
+def _free_annotation_width(
+    element: LessonElement,
+    target: "PlacedElement",
+    placed: dict,
+    annotated: set,
+    config: VideoRenderConfig,
+    measure=None,
+) -> int:
+    """How wide an annotation's box can be, given what is beside it.
+
+    At least one cell pitch. Wider when its words need it and the room is
+    free: the box may reach halfway to the nearest element in the same
+    row that ALSO carries an annotation — an unannotated neighbour has
+    nothing under it to collide with — and never past the frame margins.
+    Symmetric about the target, so the words stay centred under it.
+
+    A long label used to be held to one pitch however empty the row
+    around it was, and was cut after three lines.
+    """
+    scale = target.scale
+    pitch_width = annotation_width(target.box, config, scale)
+    centre = target.box.center_x
+
+    left = centre - config.margin // 2
+    right = config.width - config.margin // 2 - centre
+    for other in placed.values():
+        if (
+            other.id == target.id
+            or other.id not in annotated
+            or other.kind != target.kind
+            or other.box.y != target.box.y
+        ):
+            continue
+        gap = abs(other.box.center_x - centre) // 2
+        if other.box.center_x < centre:
+            left = min(left, gap)
+        else:
+            right = min(right, gap)
+    allowed = 2 * max(0, min(left, right))
+
+    size = annotation_font_size(config, scale)
+    need = round((measure or estimate_width)(element.value, size)) + 8
+    wanted = max(pitch_width, min(need, config.max_annotation_width))
+    return max(1, min(allowed, wanted)) if allowed else pitch_width
+
+
+def _clear_of_neighbours(box: Box, members: list[Box], others: list[Box]) -> Box:
+    """Pull a group's sides in so they stop short of things not in it.
+
+    A group around part of a row used to be padded straight into the
+    next cell: its outline ran through a value that was not a member.
+    Each side stops halfway between the members and the nearest
+    non-member it would otherwise cross. Only sides, and only for things
+    wholly to one side of the members; a non-member in the middle of the
+    members cannot be excluded by a rectangle, and is left as it is.
+    """
+    if not members:
+        return box
+    left, right = box.x, box.right
+    lo = min(m.x for m in members)
+    hi = max(m.right for m in members)
+    top, bottom = box.y, box.bottom
+    for other in others:
+        if other.bottom <= top or other.y >= bottom:
+            continue
+        if other.right <= lo and other.right > left:
+            left = min(lo - 2, (other.right + lo + 1) // 2)
+        elif other.x >= hi and other.x < right:
+            right = max(hi + 2, (other.x + hi) // 2)
+    return Box(left, box.y, max(1, right - left), box.height)
+
+
 def annotation_offsets(
     attached: list[LessonElement],
     heights: dict[str, int],
@@ -924,15 +1010,38 @@ def layout_nodes(
     return node_boxes(count, config, top)[0]
 
 
+def node_diameter_for(values, config: VideoRenderConfig, measure=None) -> int:
+    """How wide a node has to be to hold the widest value in its row."""
+    measure = measure or estimate_width
+    widest = max(
+        (measure(str(value), config.node_size) for value in values), default=0
+    )
+    return int(min(config.max_node_diameter, max(config.node_diameter, widest + 24)))
+
+
+def stack_width_for(values, config: VideoRenderConfig, measure=None) -> int:
+    """How wide a pile has to be for its longest frame to be read whole."""
+    measure = measure or estimate_width
+    widest = max(
+        (measure(str(value), config.stack_size) for value in values), default=0
+    )
+    return int(min(
+        config.max_stack_item_width,
+        config.usable_width(),
+        max(config.stack_item_width, widest + 28),
+    ))
+
+
 def node_boxes(
-    count: int, config: VideoRenderConfig, top: int, squeeze: float = 1.0
+    count: int, config: VideoRenderConfig, top: int, squeeze: float = 1.0,
+    content_diameter: int | None = None,
 ) -> tuple[list[Box], float]:
     """The circles of a row, and the scale they were drawn at."""
     if count <= 0:
         return [], 1.0
 
     diameter, gap, scale = fit_row(
-        count, config.node_diameter, config.node_gap,
+        count, max(config.node_diameter, content_diameter or 0), config.node_gap,
         config.min_node_diameter, config, squeeze,
     )
 
@@ -970,7 +1079,8 @@ def layout_stack(
 
 
 def stack_boxes(
-    count: int, config: VideoRenderConfig, top: int, squeeze: float = 1.0
+    count: int, config: VideoRenderConfig, top: int, squeeze: float = 1.0,
+    content_width: int | None = None,
 ) -> tuple[list[Box], float]:
     """The items of a pile, and the scale they were drawn at.
 
@@ -992,7 +1102,9 @@ def stack_boxes(
 
     height = max(config.min_stack_item_height, int(config.stack_item_height * scale))
     gap = max(2, int(config.stack_item_gap * scale))
-    width = int(config.stack_item_width * max(scale, 0.75))
+    width = int(
+        max(config.stack_item_width, content_width or 0) * max(scale, 0.75)
+    )
 
     # The same last resort a row uses: once the floor binds, the scale no
     # longer predicts the height, so close the gaps and then the items
@@ -1166,6 +1278,11 @@ def interpolate_placed(
         target_box=target,
         scale=lerp(start.scale, end.scale, progress),
         lines=end.lines if progress >= 0.5 else start.lines,
+        anchor_x=(
+            round(lerp(start.anchor_x, end.anchor_x, progress))
+            if start.anchor_x is not None and end.anchor_x is not None
+            else (end.anchor_x if progress >= 0.5 else start.anchor_x)
+        ),
     )
 
 
@@ -1231,10 +1348,16 @@ def _band_height(
         )
         return boxes[0].height
     if kind == "node":
-        boxes, _ = node_boxes(len(elements), config, 0, squeeze)
+        boxes, _ = node_boxes(
+            len(elements), config, 0, squeeze,
+            node_diameter_for([e.value for e in elements], config, measure),
+        )
         return boxes[0].height
     if kind == "stack":
-        boxes, _ = stack_boxes(len(elements), config, 0, squeeze)
+        boxes, _ = stack_boxes(
+            len(elements), config, 0, squeeze,
+            stack_width_for([e.value for e in elements], config, measure),
+        )
         return max(box.bottom for box in boxes)
     if kind == "code":
         return sum(
@@ -1356,10 +1479,31 @@ def layout_scene(
     # unscaled depth costs only a little slack and never too little.
 
     bands = [(kind, by_kind[kind]) for kind in _BAND_ORDER if by_kind[kind]]
-    band_reserve = {
-        kind: reserve if any(e.id in targeted for e in elements) else 0
-        for kind, elements in bands
-    }
+
+    # Each band reserves room for ITS annotations only. One depth for the
+    # whole scene — the deepest stack under any target — used to be
+    # reserved under every band with anything annotated, so a three-line
+    # pointer on an array also left three lines of nothing under the
+    # stack, and a crowded scene shrank to fit space it never used. A
+    # stack reserves nothing: its annotations sit beside it.
+    def reserve_for(kind: str, elements: list[LessonElement]) -> int:
+        if kind == "stack":
+            return 0
+        ids = {e.id for e in elements}
+        mine = [a for a in attached if a.target_id in ids]
+        if not mine:
+            return 0
+        return config.attachment_gap + annotation_depth(mine, config, measure)
+
+    band_reserve = {kind: reserve_for(kind, elements) for kind, elements in bands}
+    del reserve, targeted
+
+    # A group nothing claims still has a name to show, and needs a place
+    # of its own: it used to be drawn wherever the cursor stopped, on top
+    # of the groups and annotations above it.
+    claimed = {e.parent_id for e in elements_in_scene if e.parent_id}
+    empty_groups = [g for g in groups if g.id not in claimed]
+    empty_group_height = config.group_label_height + 2 * config.group_padding
 
     # A group reaches above its topmost child by its own padding and
     # label. Budgeting for that here is what stops a centred scene from
@@ -1377,6 +1521,8 @@ def layout_scene(
             )
             + sum(band_reserve.values())
             + int(config.band_gap * squeeze) * max(0, len(bands) - 1)
+            + len(empty_groups)
+            * (empty_group_height + (int(config.band_gap * squeeze) if bands else 0))
         )
 
     # Measure at full size, then, only if the scene is too tall for the
@@ -1387,7 +1533,8 @@ def layout_scene(
     # the lesson put side by side. What this replaces is worse than
     # either: the content simply ran past the caption rule and off the
     # bottom of the frame.
-    available = config.stage_height() - group_headroom
+    padding = config.stage_padding
+    available = config.stage_height() - group_headroom - 2 * padding
     squeeze = fit_scale(measured(1.0), available, config.min_scale)
 
     # Then converge. A single ratio is not quite enough on its own,
@@ -1407,7 +1554,7 @@ def layout_scene(
 
     content_height = measured(squeeze)
 
-    highest = config.stage_top() + group_headroom
+    highest = config.stage_top() + padding + group_headroom
     lowest = highest + max(0, available - content_height)
     start = highest + max(0, (available - content_height) // 2)
     if anchor is not None:
@@ -1442,9 +1589,15 @@ def layout_scene(
                 cell_width_for([e.value for e in elements], config, measure),
             )
         elif kind == "node":
-            boxes, scale = node_boxes(len(elements), config, cursor.y, squeeze)
+            boxes, scale = node_boxes(
+                len(elements), config, cursor.y, squeeze,
+                node_diameter_for([e.value for e in elements], config, measure),
+            )
         elif kind == "stack":
-            boxes, scale = stack_boxes(len(elements), config, cursor.y, squeeze)
+            boxes, scale = stack_boxes(
+                len(elements), config, cursor.y, squeeze,
+                stack_width_for([e.value for e in elements], config, measure),
+            )
         elif kind == "code":
             boxes = []
             scale = squeeze
@@ -1496,18 +1649,23 @@ def layout_scene(
     # height, and the heights decide where the next one under the same
     # target starts.
     wrapped_annotations: dict[str, tuple[str, ...]] = {}
+    widths: dict[str, int] = {}
     heights: dict[str, int] = {}
+    annotated = {e.target_id for e in attached if e.target_id in placed}
     for element in attached:
         target = placed.get(element.target_id) if element.target_id else None
         if target is None or target.kind == "stack":
             continue
-        width = annotation_width(target.box, config, target.scale)
+        width = _free_annotation_width(
+            element, target, placed, annotated, config, measure
+        )
         lines = annotation_lines(
             element.value,
             annotation_wrap_width(element, attached, width, target.box.width),
             config, measure, target.scale,
             max_lines=reserved_lines.get(element.id),
         )
+        widths[element.id] = width
         wrapped_annotations[element.id] = tuple(lines)
         heights[element.id] = annotation_height(len(lines), config, target.scale)
 
@@ -1542,26 +1700,56 @@ def layout_scene(
         if target.kind == "stack":
             box = layout_beside(target.box, config, scale)
             room = config.width - config.margin // 2 - box.x
-            box = Box(box.x, box.y, max(box.width, min(room, 320)), box.height)
+            size = annotation_font_size(config, scale)
+            # As wide as the words, plus the pointer's mark, so the name
+            # sits next to its item. It used to be widened to the frame's
+            # edge with the words centred in it, 150 pixels away.
+            mark = 22 if element.kind == "pointer" else 0
+            need = round((measure or estimate_width)(element.value, size)) + 16 + mark
+            box = Box(box.x, box.y, max(40, min(room, need)), box.height)
             remember(
                 element, box, target.box, scale=scale,
                 lines=tuple(annotation_lines(
-                    element.value, box.width, config, measure, scale, max_lines=1)),
+                    element.value, box.width - mark, config, measure, scale,
+                    max_lines=1)),
             )
             continue
 
         lines = wrapped_annotations[element.id]
-        width = annotation_width(target.box, config, scale)
+        width = widths[element.id]
         top = (
             target.box.bottom
             + round(config.attachment_gap * scale)
             + offsets.get(element.id, 0)
         )
         shift = 0
+        anchor_x = None
         if _arrow_shares(element, attached):
             # When the target already carries a label or pointer, the
             # shaft moves into the channel their wrapping left clear.
             shift, _ = arrow_channel(target.box.width)
+            # A single word wider than the channel cannot wrap into it
+            # ('current' under a 76-pixel node). Then the shaft starts
+            # clear of the widest line and angles in, so its head still
+            # lands on the target instead of the words.
+            size = annotation_font_size(config, scale)
+            widest = max(
+                (
+                    (measure or estimate_width)(line, size)
+                    for other in attached
+                    if other.target_id == element.target_id
+                    and other.kind in ("label", "pointer")
+                    for line in wrapped_annotations.get(other.id, ())
+                ),
+                default=0,
+            )
+            clear = int(widest / 2) + 8
+            if clear > shift:
+                shift = clear
+                anchor_x = target.box.center_x + min(
+                    arrow_channel(target.box.width)[0],
+                    max(0, target.box.width // 2 - 6),
+                )
         box = Box(
             # Centred on the target exactly: x + width // 2 is the
             # target's centre, whatever the parity of either width.
@@ -1571,6 +1759,8 @@ def layout_scene(
             height=heights[element.id],
         )
         remember(element, box, target.box, scale=scale, lines=lines)
+        if anchor_x is not None:
+            placed[element.id] = replace(placed[element.id], anchor_x=anchor_x)
 
     # Groups last: their bounds are whatever their children turned out to
     # occupy, which is only known once everything else is placed.
@@ -1591,12 +1781,28 @@ def layout_scene(
             and element.id in placed
             and element.id not in members
         ]
-        box = (
-            layout_group([child.box for child in children], config)
-            if children
-            else layout_empty_group(config, cursor.y)
+        if not children:
+            continue
+        box = _clear_of_neighbours(
+            layout_group([child.box for child in children], config),
+            [child.box for child in children],
+            [
+                other.box for other in placed.values()
+                if other.id not in {child.id for child in children}
+                and other.kind != "group"
+            ],
         )
         remember(group, box)
+
+    # Empty groups below everything else, each in the room measured for it.
+    if empty_groups:
+        y = max((e.box.bottom for e in placed.values()), default=cursor.y)
+        for group in empty_groups:
+            if placed:
+                y += int(config.band_gap * squeeze)
+            box = layout_empty_group(config, y)
+            remember(group, box)
+            y = box.bottom
 
     # Emitted in the scene's own order so drawing order is stable.
     return SceneLayout(

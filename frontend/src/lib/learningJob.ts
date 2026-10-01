@@ -164,18 +164,16 @@ export async function prepareLesson(
 // ---------------------------------------------------------------- display
 
 /**
- * The stages the loading screen lists, in the order they happen.
- *
- * "finishing" — storing the assessment, asking for the video — is left
- * off: it takes a moment, and listing it would add a line that is never
- * visibly in progress.
+ * The stages the loading screen lists, in the order they happen — every
+ * stage the backend reports, each named for what it is doing.
  */
 export const STAGE_LABELS: ReadonlyArray<readonly [LearningStage, string]> = [
-  ["analyzing", "Working out which concept you're asking about"],
-  ["explaining", "Writing an explanation pitched at your level"],
-  ["planning", "Planning how to teach it"],
-  ["visualizing", "Designing the visual lesson"],
-  ["assessing", "Writing questions to check your understanding"],
+  ["analyzing", "Analyzing your request"],
+  ["explaining", "Building your explanation"],
+  ["planning", "Planning your learning path"],
+  ["visualizing", "Creating the visual lesson"],
+  ["assessing", "Preparing your assessment"],
+  ["finishing", "Finalizing your lesson"],
 ];
 
 export type StageState = "done" | "active" | "pending";
@@ -194,7 +192,5 @@ export function stageState(
   if (!progress) return "pending";
   if (progress.completed.includes(stage)) return "done";
   if (progress.stage === stage) return "active";
-  // Everything listed is behind the unlisted final stage.
-  if (progress.stage === "finishing") return "done";
   return "pending";
 }

@@ -125,6 +125,8 @@ export default function App() {
 
   // Null until the learner picks — that is what makes it their choice.
   const [mode, setMode] = useState<LearningMode | null>(null);
+  // The view the learner came Back from, so the choice can say so.
+  const [lastMode, setLastMode] = useState<LearningMode | null>(null);
 
   // Visual mode plays the rendered video by default. A learner can drop
   // to the interactive frames — same lesson, stepped by hand — and a
@@ -145,6 +147,10 @@ export default function App() {
   // a marked assessment that arrives after the learner has left is
   // dropped rather than resurrected over whatever they are doing now.
   const learnGate = useRef(new RequestGate());
+  // Where the learner had got to in each video, by job. A ref, not
+  // state: it changes several times a second during playback and nothing
+  // on screen depends on it until the player is mounted again after Back.
+  const videoPositions = useRef<Record<string, number>>({});
   const submitGate = useRef(new RequestGate());
   const [submitError, setSubmitError] = useState<SubmitFailure | null>(null);
   const [lastCorrelation, setLastCorrelation] = useState<string | null>(null);
@@ -181,10 +187,12 @@ export default function App() {
     setOutcome(null);
     setAnswers({});
     setMode(null);
+    setLastMode(null);
     setInteractiveLesson(false);
     setInteractiveNext(false);
     setShowingNext(false);
     setSubmitError(null);
+    videoPositions.current = {};
   }
 
   async function handleStart(prompt: string) {
@@ -308,6 +316,7 @@ export default function App() {
    * finds it where it was.
    */
   function handleBackToOptions() {
+    setLastMode(mode);
     setMode((current) => backToLessonOptions({ mode: current }).mode);
     window.scrollTo({ top: 0 });
   }
@@ -421,6 +430,7 @@ export default function App() {
       >
         <ProfileView
           account={displayName(session)}
+          onStartLearning={handleHome}
           onBack={() => {
             setProfileOpen(false);
             window.scrollTo({ top: 0 });
@@ -490,7 +500,13 @@ export default function App() {
           />
 
           {!learning && (
-            <LearningModeChoice plan={lesson.plan} onChoose={setMode} />
+            <LearningModeChoice
+              plan={lesson.plan}
+              onChoose={setMode}
+              lastMode={lastMode}
+              answered={Object.keys(answers).length}
+              total={lesson.assessment.questions.length}
+            />
           )}
 
           {learning && (
@@ -508,6 +524,11 @@ export default function App() {
                   <VideoLessonView
                     state={sessionVideo}
                     onUseInteractive={() => setInteractiveLesson(true)}
+                    startAt={videoPositions.current[sessionVideo.video.job_id] ?? 0}
+                    onPosition={(seconds) => {
+                      const id = sessionVideo.video?.job_id;
+                      if (id) videoPositions.current[id] = seconds;
+                    }}
                   />
                 ) : (
                   <VisualExplanationView

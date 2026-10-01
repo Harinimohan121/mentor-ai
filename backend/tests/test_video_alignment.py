@@ -161,9 +161,23 @@ def test_several_pointers_on_one_cell_stack_without_overlapping():
 # 3, 4  names wrap instead of being cut
 # --------------------------------------------------------------------------
 
+def boxed_in(target, value, kind="pointer"):
+    """A name on `target` whose neighbours both carry names too.
+
+    The width it may use is then one cell pitch: the case where it must
+    wrap. With free neighbours it would spread onto one line instead.
+    """
+    index = int(target[1:])
+    return lay(cells([3, 7, 11, 19, 23]) + [
+        element(id="p", kind=kind, value=value, target_id=target),
+        element(id="left", kind="pointer", value="a", target_id=f"c{index - 1}"),
+        element(id="right", kind="pointer", value="b", target_id=f"c{index + 1}"),
+    ])
+
+
 def test_low_high_mid_is_wrapped_not_truncated():
-    laid = lay(cells([3, 7, 11, 19, 23]) + [
-        element(id="p", kind="pointer", value="low, high, mid", target_id="c4")])
+    # Boxed in by named neighbours, so it has one pitch and must wrap.
+    laid = boxed_in("c2", "low, high, mid")
     pointer = laid.by_id()["p"]
     assert " ".join(pointer.lines) == "low, high, mid", pointer.lines
     assert len(pointer.lines) >= 2
@@ -180,8 +194,7 @@ def test_the_real_lessons_merged_pointer_keeps_every_word():
 
 def test_a_long_name_is_wrapped_to_a_few_lines_and_marked_if_cut():
     value = "the element we are comparing against the target on this pass"
-    laid = lay(cells([1, 2, 3]) + [
-        element(id="p", kind="pointer", value=value, target_id="c1")])
+    laid = boxed_in("c2", value)
     pointer = laid.by_id()["p"]
     assert len(pointer.lines) <= CONFIG.max_annotation_lines
     assert pointer.lines[-1].endswith("…"), "a cut was not marked"
@@ -189,9 +202,27 @@ def test_a_long_name_is_wrapped_to_a_few_lines_and_marked_if_cut():
         assert text_width(line, pointer) <= pointer.box.width
 
 
+def test_a_name_with_room_beside_it_stays_on_one_line():
+    """Wrapping is for when there is no room, not by default."""
+    laid = lay(cells([3, 7, 11, 19, 23]) + [
+        element(id="p", kind="pointer", value="low, high, mid", target_id="c2")])
+    pointer = laid.by_id()["p"]
+    assert pointer.lines == ("low, high, mid",)
+    assert pointer.box.center_x == pointer.target_box.center_x
+    assert text_width(pointer.lines[0], pointer) <= pointer.box.width
+
+
+def test_a_long_name_with_room_uses_it_instead_of_being_cut():
+    value = "the element we compare against on this pass"
+    laid = lay(cells(list(range(9))) + [
+        element(id="p", kind="label", value=value, target_id="c4")])
+    label = laid.by_id()["p"]
+    assert " ".join(label.lines) == value and all("…" not in l for l in label.lines)
+    assert label.box.width <= CONFIG.max_annotation_width
+
+
 def test_a_wrapped_name_is_actually_drawn_on_every_line():
-    laid = lay(cells([3, 7, 11]) + [
-        element(id="p", kind="pointer", value="low, high, mid", target_id="c1")])
+    laid = boxed_in("c2", "low, high, mid")
     pointer = laid.by_id()["p"]
     rows = ink_rows(render_scene_frame("T", laid, CONFIG), pointer.box)
     # Ink spans more than one line's height: the second line is there.

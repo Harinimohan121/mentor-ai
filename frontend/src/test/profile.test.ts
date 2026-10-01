@@ -87,8 +87,10 @@ test("each studied concept gets its percentage and a progress bar", () => {
 
 test("the page says what the number means, and not what it doesn't", () => {
   const markup = view.renderProfile({ state: "ready", profile: profile([BINARY]) }, null);
-  assert.match(markup, /estimate of what you&#x27;ve shown in your assessments|estimate of what you've shown in your assessments/);
-  assert.match(markup, /not a completion score/);
+  // Wording updated this phase to the brief's: an estimate from what was
+  // demonstrated in assessments, explicitly not course completion.
+  assert.match(markup, /estimate based on what you have demonstrated in your\s+assessments/);
+  assert.match(markup, /not a measure of how much of a course you have completed/);
   assert.ok(!/course complet|% complete/i.test(markup));
 });
 

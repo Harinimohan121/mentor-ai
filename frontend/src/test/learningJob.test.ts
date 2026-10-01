@@ -253,17 +253,29 @@ test("stages are marked exactly as the backend reported them", () => {
   assert.ok(!/%/.test(markup), "a percentage was invented");
 });
 
-test("the final bookkeeping stage marks every listed stage done", () => {
+test("finalizing is its own stage, shown in progress only while it runs", () => {
+  // Changed from the previous phase, where "finishing" was left off the
+  // list and treated as marking everything done. It is a real stage the
+  // backend reports, so it is now listed and shown like the others.
   const progress: LessonProgress = {
     stage: "finishing",
     completed: ["analyzing", "explaining", "planning", "visualizing", "assessing"],
   };
-  for (const [stage] of STAGE_LABELS) assert.equal(stageState(stage, progress), "done");
+  for (const [stage] of STAGE_LABELS) {
+    assert.equal(stageState(stage, progress), stage === "finishing" ? "active" : "done");
+  }
+  assert.match(view.renderLoadingAt(progress), /Finalizing your lesson/);
+});
+
+test("every stage the backend can report has a line on the screen", () => {
+  const listed = STAGE_LABELS.map(([stage]) => stage);
+  assert.deepEqual(listed,
+    ["analyzing", "explaining", "planning", "visualizing", "assessing", "finishing"]);
 });
 
 test("the loading screen says what Mentor is doing and offers a way out", () => {
   const markup = view.renderLoadingAt({ stage: "analyzing", completed: [] });
   assert.match(markup, /Mentor is preparing your lesson/);
-  assert.match(markup, /Working out which concept/);
+  assert.match(markup, /Analyzing your request/);
   assert.match(markup, /<button[^>]*type="button"[^>]*>Cancel/);
 });

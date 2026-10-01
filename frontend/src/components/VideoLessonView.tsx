@@ -1,6 +1,7 @@
 import { videoSrc } from "../api/mentorApi";
 import type { LessonVideoState } from "./useLessonVideo";
 import { STALL_MESSAGE, canResume } from "../lib/videoPolling";
+import { resumePoint } from "../lib/navigation";
 
 /**
  * Plays the lesson's rendered video, or says honestly why it can't.
@@ -32,9 +33,21 @@ interface Props {
   state: LessonVideoState;
   /** Shown under the player so the learner can reach the other mode. */
   onUseInteractive?: () => void;
+  /**
+   * Where to resume, in seconds. Leaving the video with Back unmounts the
+   * player; coming back to it should not start the lesson over.
+   */
+  startAt?: number;
+  /** Told where playback has got to, so the caller can keep it. */
+  onPosition?: (seconds: number) => void;
 }
 
-export function VideoLessonView({ state, onUseInteractive }: Props) {
+export function VideoLessonView({
+  state,
+  onUseInteractive,
+  startAt = 0,
+  onPosition,
+}: Props) {
   const { video, stalled, resume } = state;
 
   if (!video) return null;
@@ -98,6 +111,12 @@ export function VideoLessonView({ state, onUseInteractive }: Props) {
         /* Keyed by job so switching lessons loads the new file rather
            than leaving the old one loaded in place. */
         key={video.job_id}
+        onLoadedMetadata={(event) => {
+          const player = event.currentTarget;
+          const resume = resumePoint(startAt, player.duration);
+          if (resume > 0) player.currentTime = resume;
+        }}
+        onTimeUpdate={(event) => onPosition?.(event.currentTarget.currentTime)}
       >
         Your browser cannot play this video.
       </video>

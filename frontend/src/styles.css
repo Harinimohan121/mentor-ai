@@ -2180,13 +2180,32 @@ ol.loading-steps {
   margin: 0;
 }
 
+/* A grid that is one column on a phone and two where there is room,
+   so a learner with many concepts gets a page, not a scroll. */
 .progress-list {
   list-style: none;
   margin: 0;
   padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 18px;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr));
+  gap: 18px 32px;
+}
+
+.progress-value-label {
+  font-weight: 500;
+  font-size: 0.78rem;
+  color: var(--text-faint);
+}
+
+.profile-empty-action {
+  align-self: center;
+  margin-top: 14px;
+}
+
+.mode-flag-last {
+  background: var(--ok-dim);
+  border-color: var(--ok);
+  color: var(--ok);
 }
 
 .progress-item {
@@ -2777,8 +2796,19 @@ ol.loading-steps {
   .auth {
     margin-top: 4vh;
   }
+  /* Five controls do not fit a phone's header: Home, the wordmark,
+     Profile, the email and Sign out overlapped. The email is the one
+     to drop — the profile page shows it — and the account controls no
+     longer shrink into the wordmark. */
   .account-email {
-    max-width: 130px;
+    display: none;
+  }
+  .learner-tag {
+    flex-shrink: 0;
+    gap: 12px;
+  }
+  .brand {
+    gap: 8px;
   }
   .main {
     padding: 28px 16px 72px;

@@ -31,6 +31,9 @@ import {
 import { ConceptExplanationView } from "../components/ConceptExplanationView";
 import { Landing } from "../components/Landing";
 import { LessonModeBar } from "../components/LessonModeBar";
+import { LearningModeChoice } from "../components/LearningModeChoice";
+import { LearningInput } from "../components/LearningInput";
+import { MentorUnderstands } from "../components/MentorUnderstands";
 import { ProfileContent } from "../components/ProfileView";
 import type { ProfileLoad } from "../components/ProfileView";
 import type { LessonProgress } from "../lib/learningJob";
@@ -230,4 +233,40 @@ export function renderShellWithProfile(withProfile: boolean): string {
       <p>content</p>
     </AppShell>,
   );
+}
+
+export function renderModeChoice(
+  lastMode: "text" | "visual" | null,
+  answered: number,
+  total: number,
+): string {
+  return html(
+    <LearningModeChoice
+      plan={{ explanation_style: "diagram-driven" } as unknown as LearningPlan}
+      onChoose={() => {}}
+      lastMode={lastMode}
+      answered={answered}
+      total={total}
+    />,
+  );
+}
+
+export function renderProfileWithStart(load: ProfileLoad): string {
+  return html(
+    <ProfileContent
+      account="new@example.test"
+      load={load}
+      onBack={() => {}}
+      onRetry={() => {}}
+      onStartLearning={() => {}}
+    />,
+  );
+}
+
+export function renderHome(returning: boolean): string {
+  return html(<LearningInput onSubmit={() => {}} busy={false} returning={returning} />);
+}
+
+export function renderUnderstands(request: string, concept: ConceptAnalysis): string {
+  return html(<MentorUnderstands request={request} concept={concept} />);
 }

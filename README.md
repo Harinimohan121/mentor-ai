@@ -172,6 +172,7 @@ cd backend
 .venv/Scripts/python tests/test_video_renderer.py
 .venv/Scripts/python tests/test_video_motion.py
 .venv/Scripts/python tests/test_video_alignment.py
+.venv/Scripts/python tests/test_renderer_audit.py
 .venv/Scripts/python tests/test_learning_jobs.py
 .venv/Scripts/python tests/test_profile.py
 .venv/Scripts/python tests/test_lesson_video.py
@@ -181,7 +182,7 @@ cd backend
 .venv/Scripts/python tests/test_evaluation.py
 ```
 
-764 tests across eighteen scripts (the list above is the core; `for f in
+785 tests across nineteen scripts (the list above is the core; `for f in
 tests/test_*.py` below runs them all), none of which call Gemini **and none of which touch a database**. The agents are stubbed, and
 `tests/no_gemini.py` replaces the one function every route to the API passes
 through, so a test that reaches for the live model fails with *Real Gemini
@@ -208,7 +209,7 @@ or resets a schema.
 ```bash
 cd frontend
 npm run build      # type-checks and builds
-npm test           # 170 tests
+npm test           # 179 tests
 ```
 
 The frontend suite runs on Node's own test runner and adds no dependency.
@@ -480,9 +481,13 @@ and returned nothing until the end. The browser now uses `POST /learn/jobs`,
 which answers `202` with a job handle in milliseconds (23 ms measured) and runs
 the same pipeline on an in-process worker, the same pattern as video jobs: no
 broker, no queue service. `GET /learn/jobs/{id}` reports the stage the
-orchestrator has actually reached (`analyzing`, `explaining`, `planning`,
-`visualizing`, `assessing`, `finishing`) — each is recorded at the moment it
-begins — and the whole session once it is ready. The loading screen marks a
+orchestrator has actually reached — each is recorded at the moment it begins —
+and the whole session once it is ready. The loading screen lists all six:
+*Analyzing your request* (`analyzing`), *Building your explanation*
+(`explaining`), *Planning your learning path* (`planning`), *Creating the visual
+lesson* (`visualizing`), *Preparing your assessment* (`assessing`) and
+*Finalizing your lesson* (`finishing`), and shows *Starting…* until the first
+poll answers. The loading screen marks a
 stage done or in progress only because the backend said so; before the first
 answer it marks nothing.
 
@@ -517,6 +522,9 @@ Back and Home are different controls that go to different places.
   text / video choice. It changes which view is on screen and nothing else:
   the lesson, its assessment, answers ticked so far, a marked result and the
   video job all stay, and nothing is requested — no Gemini call, no new job.
+  The video's poll keeps following the same job, the choice marks the view
+  the learner came from and says how many answers are kept, and choosing
+  Video again resumes playback where it stopped.
 - **Home**, in the header, leaves the lesson for the question box and cancels
   anything still being prepared.
 - **Profile**, in the header, opens over whatever is on screen; its own Back
@@ -537,8 +545,10 @@ assessments behind it and any active misconceptions. The page calls it what it
 is — the learner model's estimate of what the learner has shown in their
 assessments, weighted toward the most recent — and not completion. A concept
 never assessed has no row and is not listed, so a new learner sees "No learning
-progress yet" instead of a list of zeros. The page fetches on every visit, so it
-shows what the last assessment left in the database.
+progress yet" and a *Start a lesson* button instead of a list of zeros.
+Concepts flow into a two-column grid where there is room and one column on a
+phone. The page fetches on every visit, so it shows what the last assessment
+left in the database.
 
 ### Verifying signup by hand
 
@@ -870,3 +880,33 @@ captured live during this work (`fixtures/binary_search_gemini_live.json`), and
 an earlier one rebuilt from frames of its video
 (`fixtures/binary_search_reconstructed.json` — a reconstruction, labelled as
 one, because its JSON was not kept).
+
+### The renderer audit
+
+Passing tests are not the same as good frames, so the renderer was also
+audited against `fixtures/renderer_audit.json`, a lesson built to break it:
+a fourteen-value row with seven pointer names, several on one cell; a linked
+list with a five-digit node; a deep call stack with names beside its frames; an
+over-long listing; groups around part of a row, around nodes and around
+nothing; and a scene with every band at once. Rendering it found:
+
+| defect | fixed in |
+|---|---|
+| every band reserved the scene's deepest annotation stack, so a crowded scene shrank to fit empty space and still ran past the caption rule | layout — each band reserves only for its own annotations; a stack reserves none (its names sit beside it) |
+| full scenes sat flush against the title band | layout — `stage_padding` keeps clear space at the stage's top and bottom |
+| a group's padding ran its outline through the neighbouring non-member cell | layout — group sides stop halfway to the nearest non-member |
+| an empty group drawn over the groups and names above it | layout — empty groups get measured room below everything |
+| `99999` cut to `999…` in a fixed node; a long stack frame cut by a fixed width | layout — nodes and stack items size to their content, within caps |
+| a long name held to one cell pitch even with free space beside it | layout — an annotation may widen into space its neighbours aren't using |
+| an arrow sharing a node with `current` ran through the word | layout — the shaft starts clear of the widest word and angles in to the target (`anchor_x`) |
+| an active stack frame rose into the frame above | drawing — a stack item's lift is capped at half its gap |
+| names beside a stack floated far from their frame; a pointer there was an upward tick aimed at nothing | layout + drawing — beside names hug their frame; a beside pointer points at it |
+
+The agent prompt also now states two conventions it previously left
+implicit: a stack is listed in push order (first item at the bottom), and a
+label names its subject with `target_id`. The contract's fields are unchanged.
+
+`tests/test_renderer_audit.py` asserts each of these generically, and runs the
+general rules over every fixture — including two real Gemini lessons captured
+live. Fifteen of its eighteen original checks fail against the renderer before
+this audit.

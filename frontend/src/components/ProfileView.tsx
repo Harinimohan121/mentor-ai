@@ -25,9 +25,11 @@ export type ProfileLoad =
 interface Props {
   account: string | null;
   onBack: () => void;
+  /** From the empty state: go and learn something. */
+  onStartLearning?: () => void;
 }
 
-export function ProfileView({ account, onBack }: Props) {
+export function ProfileView({ account, onBack, onStartLearning }: Props) {
   const [load, setLoad] = useState<ProfileLoad>({ state: "loading" });
   const [attempt, setAttempt] = useState(0);
 
@@ -50,6 +52,7 @@ export function ProfileView({ account, onBack }: Props) {
       account={account}
       load={load}
       onBack={onBack}
+      onStartLearning={onStartLearning}
       onRetry={() => {
         setLoad({ state: "loading" });
         setAttempt((n) => n + 1);
@@ -64,11 +67,13 @@ export function ProfileContent({
   load,
   onBack,
   onRetry,
+  onStartLearning,
 }: {
   account: string | null;
   load: ProfileLoad;
   onBack: () => void;
   onRetry: () => void;
+  onStartLearning?: () => void;
 }) {
   return (
     <div className="profile appear">
@@ -131,13 +136,21 @@ export function ProfileContent({
           </div>
         )}
 
-        {load.state === "ready" && <ProgressList profile={load.profile} />}
+        {load.state === "ready" && (
+          <ProgressList profile={load.profile} onStartLearning={onStartLearning} />
+        )}
       </section>
     </div>
   );
 }
 
-function ProgressList({ profile }: { profile: LearnerProfileView }) {
+function ProgressList({
+  profile,
+  onStartLearning,
+}: {
+  profile: LearnerProfileView;
+  onStartLearning?: () => void;
+}) {
   const concepts = studiedConcepts(profile.concepts);
 
   if (concepts.length === 0) {
@@ -148,6 +161,15 @@ function ProgressList({ profile }: { profile: LearnerProfileView }) {
           Start a lesson and answer its questions to build your learning
           profile.
         </p>
+        {onStartLearning && (
+          <button
+            type="button"
+            className="btn btn-primary profile-empty-action"
+            onClick={onStartLearning}
+          >
+            Start a lesson
+          </button>
+        )}
       </div>
     );
   }
@@ -155,9 +177,9 @@ function ProgressList({ profile }: { profile: LearnerProfileView }) {
   return (
     <>
       <p className="hint profile-explainer">
-        Mastery is Mentor's current estimate of what you've shown in your
+        Mastery is an estimate based on what you have demonstrated in your
         assessments on each concept, weighted toward your most recent attempt.
-        It is not a completion score.
+        It is not a measure of how much of a course you have completed.
       </p>
       <ul className="progress-list">
         {concepts.map((concept) => {
@@ -166,7 +188,10 @@ function ProgressList({ profile }: { profile: LearnerProfileView }) {
             <li key={concept.concept_id} className="progress-item">
               <div className="progress-row">
                 <span className="progress-name">{concept.concept}</span>
-                <span className="progress-value">{percent}%</span>
+                <span className="progress-value">
+                  <span className="progress-value-label">Mastery</span>{" "}
+                  <strong>{percent}%</strong>
+                </span>
               </div>
               <div
                 className="progress-track"

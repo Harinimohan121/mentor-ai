@@ -419,6 +419,22 @@ def _draw_label(draw, element, config, style, alpha, box):
 def _draw_pointer(draw, element, config, style, alpha, box):
     """A triangle aimed at the target, with the pointer's name beneath it."""
     colour = _rgba(ACCENT, alpha)
+    target = element.target_box
+    if target is not None and box.x >= target.right:
+        # Beside a stack item: aimed left at it, the name following on
+        # the same line. Drawn as an upward tick under nothing, it read
+        # as pointing at empty space.
+        half = max(5, round(8 * getattr(element, "scale", 1.0)))
+        tip = target.right + 3
+        cy = box.center_y
+        draw.polygon(
+            [(tip, cy), (tip + 2 * half, cy - half), (tip + 2 * half, cy + half)],
+            fill=colour,
+        )
+        font = _font(_scaled(config.attached_size, element, 10))
+        text = _annotation_lines(element, font, box)[0]
+        draw.text((tip + 2 * half + 6, cy), text, font=font, fill=colour, anchor="lm")
+        return
     # Anchored to the target rather than to a fixed gap, so it still
     # meets what it points at when the row it hangs from has shrunk.
     tip_y = (
@@ -450,15 +466,19 @@ def _draw_arrow(draw, element, config, style, alpha, box):
     if element.target_box is not None:
         head_y = element.target_box.bottom + 4
         half = max(5, round(7 * getattr(element, "scale", 1.0)))
+        # Straight up, unless layout moved the shaft's start clear of wide
+        # words beside it; then it angles in to where the head lands.
+        head_x = getattr(element, "anchor_x", None)
+        head_x = box.center_x if head_x is None else head_x
         draw.line(
-            [(box.center_x, box.y), (box.center_x, head_y + half + 2)],
+            [(box.center_x, box.y), (head_x, head_y + half + 2)],
             fill=colour, width=2,
         )
         draw.polygon(
             [
-                (box.center_x, head_y),
-                (box.center_x - half, head_y + half + 2),
-                (box.center_x + half, head_y + half + 2),
+                (head_x, head_y),
+                (head_x - half, head_y + half + 2),
+                (head_x + half, head_y + half + 2),
             ],
             fill=colour,
         )
@@ -606,6 +626,23 @@ def _draw_group(draw, element, config, style, alpha, box):
 # The type size prose is drawn at, for measuring where its words end.
 TEXT_SIZE_FOR_EXTENT = VideoRenderConfig().text_size
 
+def _lift(element, style: StateStyle, config: VideoRenderConfig) -> int:
+    """How far an element rises for emphasis, given what is around it.
+
+    Annotations take none: they keep one baseline under their target.
+    A stack item rises at most half the gap above it — an active frame
+    used to rise ten pixels into a pile whose items are six apart, and
+    was drawn over the frame above. Everything else rises as its state
+    says.
+    """
+    if element.kind in ANNOTATION_KINDS:
+        return 0
+    if element.kind == "stack":
+        gap = max(2, int(config.stack_item_gap * getattr(element, "scale", 1.0)))
+        return max(style.lift, -(gap // 2))
+    return style.lift
+
+
 # The kinds that point at something else. They take no lift of their own.
 ANNOTATION_KINDS = frozenset({"pointer", "label", "arrow"})
 
@@ -651,7 +688,7 @@ def _draw_element(
     # anchored to the target — in a real binary-search lesson, 'mid' and
     # 'low' sat at different heights in the same row, and swapped heights
     # from one scene to the next. Annotations now keep one baseline.
-    lift = 0 if element.kind in ANNOTATION_KINDS else style.lift
+    lift = _lift(element, style, config)
     box = Box(element.box.x, element.box.y + lift,
               element.box.width, element.box.height)
     drawer(draw, element, config, style, opacity * style.opacity, box)
@@ -792,9 +829,16 @@ def _with_motion(element: PlacedElement, effect: Effect) -> PlacedElement:
     if changed.kind == "arrow" and effect.draw < 1.0 and changed.target_box is not None:
         target = changed.target_box
         reach = round(lerp(changed.box.y, target.bottom, effect.draw))
+        anchor = changed.anchor_x
         changed = replace(
             changed,
             target_box=Box(target.x, reach - target.height, target.width, target.height),
+            # An angled shaft part-drawn ends part of the way along its
+            # own line, not straight above where it started.
+            anchor_x=(
+                round(lerp(changed.box.center_x, anchor, effect.draw))
+                if anchor is not None else None
+            ),
         )
     return changed
 
@@ -825,7 +869,7 @@ def _draw_attention(
     for element, effect in live:
         style = STATE_STYLES[element.state]
         colour = OK if element.state == "active" else ACCENT
-        box = Box(element.box.x, element.box.y + style.lift,
+        box = Box(element.box.x, element.box.y + _lift(element, style, VideoRenderConfig()),
                   element.box.width, element.box.height)
         if element.kind == "text":
             box = _text_extent(element, box)
